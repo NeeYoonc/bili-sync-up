@@ -114,10 +114,13 @@ for _v in 8 7 6 5 ""; do
 done
 export HOME="${HOME:-/var/packages/bili-sync-up/var/home}"
 export BILI_SYNC_CONFIG_DIR="${BILI_SYNC_CONFIG_DIR:-$HOME/.config/bili-sync}"
+# 临时目录必须落在可执行盘上：yt-dlp（PyInstaller 单文件）启动时会把内嵌库解包到
+# TMPDIR 再加载，DSM 的 /tmp 是 tmpfs noexec，直接用会报 libz.so.1: failed to map segment。
+export TMPDIR="${TMPDIR:-$BILI_SYNC_CONFIG_DIR/tmp}"
 export TZ="${TZ:-Asia/Shanghai}"
 export RUST_LOG="${RUST_LOG:-None,bili_sync=info}"
 [ -x "$(command -v ffmpeg 2>/dev/null)" ] || echo "[warn] 未找到 ffmpeg，视频合并会失败（请先安装套件源里的 FFmpeg 套件）"
-mkdir -p "$HOME" "$BILI_SYNC_CONFIG_DIR"
+mkdir -p "$HOME" "$BILI_SYNC_CONFIG_DIR" "$TMPDIR"
 exec "$BIN_DIR/bili-sync-rs" "$@"
 START
 chmod +x "$WORK/app/bin/start.sh"

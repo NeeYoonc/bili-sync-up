@@ -1,5 +1,11 @@
 # 更新记录
 
+## 未发布
+
+**修复**
+
+- **群晖等 /tmp 为 noexec 的系统上 yt-dlp 自动安装后无法执行**：yt-dlp 是 PyInstaller 单文件打包，启动时会把内嵌的动态库解包到临时目录再加载；DSM 的 `/tmp` 是 tmpfs 且带 `noexec`，解包后无法映射，会报 `libz.so.1: failed to map segment from shared object`（退出码 127），导致自动安装的 yt-dlp 一直「无法执行」、外源扫描被整轮跳过。现在 yt-dlp 子进程统一使用程序自己可执行目录下的临时目录（`TMPDIR`，Windows 同时设置 `TMP`/`TEMP`），群晖套件启动脚本也会显式设置 `TMPDIR`；下载后仍无法执行时，错误信息会带出真实原因（如 `failed to map segment`）。
+
 ## v3.1.8.5 (2026-11-27)
 
 **修复**
