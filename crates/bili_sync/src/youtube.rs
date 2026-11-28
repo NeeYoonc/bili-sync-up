@@ -9377,19 +9377,51 @@ async fn ytdlp_version() -> Option<String> {
 }
 
 async fn ytdlp_version_at(executable: &Path) -> Option<String> {
-    let output = tokio::time::timeout(
-        YTDLP_VERSION_TIMEOUT,
-        crate::utils::process::tokio_command(executable)
-            .arg("--version")
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    match ytdlp_version_attempt(executable).await {
+        Ok(version) => Some(version),
+        Err(error) => {
+            debug!(path = %executable.display(), "读取 yt-dlp 版本失败: {error}");
+            None
+        }
+    }
+}
+
+/// 执行 `yt-dlp --version`：成功返回版本号，失败返回可直接展示的原因（含 stderr 首行）。
+///
+/// 单独实现是为了让「下载的 yt-dlp 无法执行」能带出真实原因，例如群晖 DSM 的
+/// `/tmp` 是 noexec，PyInstaller 解包 libz 后会报 `failed to map segment from shared object`。
+async fn ytdlp_version_attempt(executable: &Path) -> std::result::Result<String, String> {
+    let mut command = crate::utils::process::tokio_command(executable);
+    apply_ytdlp_temp_dir(&mut command);
+    let output = tokio::time::timeout(YTDLP_VERSION_TIMEOUT, command.arg("--version").output())
+        .await
+        .map_err(|_| format!("执行 yt-dlp --version 超时（{} 秒）", YTDLP_VERSION_TIMEOUT.as_secs()))?
+        .map_err(|error| format!("执行 yt-dlp --version 失败：{error}"))?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        debug!(
+            path = %executable.display(),
+            stdout = %stdout,
+            stderr = %stderr,
+            code = ?output.status.code(),
+            "yt-dlp --version 非 0 退出"
+        );
+        let reason = first_non_empty_line(&stderr)
+            .or_else(|| first_non_empty_line(&stdout))
+            .unwrap_or("没有 stderr 输出");
+        let code = output
+            .status
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        return Err(format!("yt-dlp --version 退出码 {code}：{reason}"));
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if version.is_empty() {
+        return Err("yt-dlp --version 没有输出".to_string());
+    }
+    Ok(version)
 }
 
 /// yt-dlp 自 2026.08.19 起内置 `visionos` 客户端：对 YouTube 走 SABR 协议的
@@ -9540,7 +9572,59 @@ fn ytdlp_runtime_target_env(
 
 const YTDLP_RUNTIME_LIBC_ENV: &str = "BILI_SYNC_YTDLP_RUNTIME_LIBC";
 
-const YTDLP_LIBC_LOADER_HINT: &str = "当前系统可能缺少该 yt-dlp 构建需要的 libc 加载器；可设置 BILI_SYNC_YTDLP_RUNTIME_LIBC=glibc 或 musl 指定运行层 libc，或把 yt-dlp 手动放到上述路径，或设置 BILI_SYNC_YTDLP_PATH 指向任意可执行文件";
+const YTDLP_LIBC_LOADER_HINT: &str = "当前系统可能缺少该 yt-dlp 构建需要的 libc 加载器；可设置 BILI_SYNC_YTDLP_RUNTIME_LIBC=glibc 或 musl 指定运行层 libc，或把 yt-dlp 手动放到上述路径，或设置 BILI_SYNC_YTDLP_PATH 指向任意可执行文件；若系统临时目录不可执行（noexec），可设置 TMPDIR（Windows 还有 TMP/TEMP）指向可执行目录";
+
+/// yt-dlp 子进程使用的临时目录：放在配置目录下，确保位于可执行盘。
+fn ytdlp_temp_dir() -> PathBuf {
+    CONFIG_DIR.join("tmp")
+}
+
+/// 创建 yt-dlp 临时目录。
+fn prepare_ytdlp_temp_dir() -> std::io::Result<PathBuf> {
+    let dir = ytdlp_temp_dir();
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// 需要注入 yt-dlp 子进程的临时目录环境变量。
+fn ytdlp_temp_env(tmp_dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut values = vec![("TMPDIR", tmp_dir.to_path_buf())];
+    if cfg!(windows) {
+        values.push(("TMP", tmp_dir.to_path_buf()));
+        values.push(("TEMP", tmp_dir.to_path_buf()));
+    }
+    values
+}
+
+/// 给 yt-dlp 子进程注入临时目录环境变量。
+///
+/// yt-dlp 是 PyInstaller onefile 打包，启动时会把内嵌动态库（如 libz）解包到临时
+/// 目录再 dlopen；若临时目录在 `noexec` 挂载点上（群晖 DSM 的 `/tmp` 就是 tmpfs
+/// noexec），解包后无法映射，会报
+/// `libz.so.1: failed to map segment from shared object`（exit 127）。
+/// 因此统一把临时目录指到配置目录下的可执行目录，创建失败才回退系统临时目录。
+fn apply_ytdlp_temp_dir(command: &mut Command) {
+    let dir = match prepare_ytdlp_temp_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            let fallback = std::env::temp_dir();
+            debug!(
+                path = %ytdlp_temp_dir().display(),
+                fallback = %fallback.display(),
+                "创建 yt-dlp 临时目录失败，回退系统临时目录: {error}"
+            );
+            fallback
+        }
+    };
+    for (key, value) in ytdlp_temp_env(&dir) {
+        command.env(key, value);
+    }
+}
+
+/// 取第一行非空文本（子进程错误摘要用）。
+fn first_non_empty_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
 
 /// 当前系统是否存在 musl 动态加载器（`/lib/ld-musl-*.so.1`）。
 ///
@@ -9761,7 +9845,7 @@ async fn download_and_install_ytdlp_impl(
             return Err(error).with_context(|| format!("写入 yt-dlp 临时文件失败：{}", temporary.display()));
         }
         set_ytdlp_executable_permissions(&temporary).await?;
-        if ytdlp_version_at(&temporary).await.is_none() {
+        if let Err(probe_error) = ytdlp_version_attempt(&temporary).await {
             let _ = tokio::fs::remove_file(&temporary).await;
             if allow_alternate {
                 if let Some(alternate) = alternate_ytdlp_package(package) {
@@ -9780,14 +9864,14 @@ async fn download_and_install_ytdlp_impl(
                     .await
                     .with_context(|| {
                         format!(
-                            "下载的 yt-dlp 无法执行（已回退 {} 构建仍失败）；{YTDLP_LIBC_LOADER_HINT}",
+                            "下载的 yt-dlp 无法执行（已回退 {} 构建仍失败）：{probe_error}；{YTDLP_LIBC_LOADER_HINT}",
                             alternate.target_key
                         )
                     });
                 }
             }
             bail!(
-                "下载的 yt-dlp 无法执行：{}；{YTDLP_LIBC_LOADER_HINT}",
+                "下载的 yt-dlp 无法执行：{}（{probe_error}）；{YTDLP_LIBC_LOADER_HINT}",
                 temporary.display()
             );
         }
@@ -9862,9 +9946,12 @@ async fn install_ytdlp_zip(bytes: &[u8], binary_path: &Path, archive_binary_name
 
     let staged_binary = staging_dir.join(archive_binary_name);
     set_ytdlp_executable_permissions(&staged_binary).await?;
-    if ytdlp_version_at(&staged_binary).await.is_none() {
+    if let Err(probe_error) = ytdlp_version_attempt(&staged_binary).await {
         let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-        bail!("下载的 yt-dlp 无法执行：{}", staged_binary.display());
+        bail!(
+            "下载的 yt-dlp 无法执行：{}（{probe_error}）；{YTDLP_LIBC_LOADER_HINT}",
+            staged_binary.display()
+        );
     }
     if tokio::fs::try_exists(&install_dir).await? {
         tokio::fs::remove_dir_all(&install_dir)
@@ -10586,6 +10673,7 @@ pub(crate) fn ytdlp_command() -> Command {
     command.kill_on_drop(true);
     command.env("PYTHONUTF8", "1");
     command.env("PYTHONIOENCODING", "utf-8");
+    apply_ytdlp_temp_dir(&mut command);
     command
 }
 
@@ -10651,7 +10739,10 @@ async fn ytdlp_supports_js_runtimes() -> bool {
     {
         return supported;
     }
-    let output = match tokio::process::Command::new(&binary).arg("--help").output().await {
+    let mut command = tokio::process::Command::new(&binary);
+    command.arg("--help");
+    apply_ytdlp_temp_dir(&mut command);
+    let output = match command.output().await {
         Ok(output) => output,
         Err(error) => {
             debug!(path = %binary.display(), "探测 yt-dlp 是否支持 --js-runtimes 失败（不缓存）: {error}");
@@ -13989,5 +14080,39 @@ mod tests {
             !message.contains("真实错误已持久化"),
             "面向用户的文案不应包含机器话术: {message}"
         );
+    }
+
+    #[test]
+    fn ytdlp_temp_dir_stays_inside_config_dir() {
+        let dir = super::ytdlp_temp_dir();
+        assert!(dir.is_absolute(), "yt-dlp 临时目录必须是绝对路径: {}", dir.display());
+        assert_eq!(dir.file_name().and_then(|name| name.to_str()), Some("tmp"));
+        assert!(dir.starts_with(crate::config::CONFIG_DIR.as_path()));
+    }
+
+    #[test]
+    fn ytdlp_temp_env_always_injects_tmpdir() {
+        let dir = std::path::Path::new("/volume1/example/config/tmp");
+        let envs = super::ytdlp_temp_env(dir);
+        assert_eq!(
+            envs.iter().filter(|(key, _)| *key == "TMPDIR").count(),
+            1,
+            "必须且只能注入一次 TMPDIR"
+        );
+        let has = |key: &str| envs.iter().any(|(name, value)| *name == key && value == dir);
+        assert!(has("TMPDIR"));
+        if cfg!(windows) {
+            assert!(has("TMP"));
+            assert!(has("TEMP"));
+        }
+    }
+
+    #[test]
+    fn first_non_empty_line_skips_blank_lines() {
+        assert_eq!(
+            super::first_non_empty_line("\n\n  libz.so.1: failed to map segment \r\nsecond"),
+            Some("libz.so.1: failed to map segment")
+        );
+        assert_eq!(super::first_non_empty_line("   \n\t\n"), None);
     }
 }
