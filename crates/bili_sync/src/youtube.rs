@@ -6138,14 +6138,131 @@ pub(crate) async fn extract_ytdlp_metadata(url: &str, platform: &str) -> Result<
     extract_ytdlp_metadata_with_cookies(url, platform, true).await
 }
 
+/// 支持 `visionos` 客户端时的 YouTube 主解析客户端组合。
+const YOUTUBE_CLIENT_ARGS_VISIONOS: &str = "youtube:player_client=web_embedded,web_safari,visionos";
+/// 支持 `visionos` 客户端时的 YouTube 备用（4K 兜底）客户端组合。
+const YOUTUBE_CLIENT_ARGS_TV_VISIONOS: &str = "youtube:player_client=tv_embedded,tv,visionos";
+/// 旧版 yt-dlp 的 YouTube 备用客户端组合：去掉它不认识的 `visionos`。
+const YOUTUBE_CLIENT_ARGS_TV_DEFAULT: &str = "youtube:player_client=tv_embedded,tv";
+
+/// 进程内缓存的 yt-dlp 版本探测结果。
+///
+/// 外层 `None` = 还没探测过；内层 `None` = 探测过但拿不到版本（例如 yt-dlp 不存在）。
+/// 每个视频都 spawn 一次 `--version` 代价太高，因此这里缓存；yt-dlp 自动安装/升级成功后
+/// 必须调用 [`invalidate_ytdlp_version_cache`] 清掉缓存。
+static YTDLP_VERSION_CACHE: LazyLock<StdMutex<Option<Option<String>>>> = LazyLock::new(|| StdMutex::new(None));
+
+fn cached_ytdlp_version() -> Option<Option<String>> {
+    YTDLP_VERSION_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn store_cached_ytdlp_version(version: Option<String>) {
+    *YTDLP_VERSION_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(version);
+}
+
+/// 清空 yt-dlp 版本缓存：自动下载/升级成功后调用，让后续解析按新版本选客户端。
+fn invalidate_ytdlp_version_cache() {
+    *YTDLP_VERSION_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// 读取（并缓存）yt-dlp 版本；只给解析路径用。
+async fn ytdlp_version_cached() -> Option<String> {
+    if let Some(cached) = cached_ytdlp_version() {
+        return cached;
+    }
+    let version = ytdlp_version().await;
+    store_cached_ytdlp_version(version.clone());
+    version
+}
+
+/// 按 yt-dlp 版本选择 YouTube 主解析的 `--extractor-args`。
+///
+/// `visionos` 客户端是 yt-dlp 2026.08.19 才加入的：旧版不认识这个名字会把整个
+/// `player_client` 组合退化成 `web_embedded,web_safari`，而该组合对不少视频直接
+/// 报 `Requested format is not available`（issue #347）。因此旧版/版本未知时返回
+/// `None`——不传 extractor-args，走 yt-dlp 默认客户端（实测可用）。
+fn youtube_client_args_for_version(version: Option<&str>) -> Option<&'static str> {
+    let supports_visionos = version.is_some_and(|version| ytdlp_version_at_least(version, YTDLP_VISIONOS_MIN_VERSION));
+    supports_visionos.then_some(YOUTUBE_CLIENT_ARGS_VISIONOS)
+}
+
+/// 备用（4K 兜底）客户端：支持 visionos 时带上 visionos，否则退化为 `tv_embedded,tv`。
+fn youtube_tv_client_args_for_version(version: Option<&str>) -> Option<&'static str> {
+    let supports_visionos = version.is_some_and(|version| ytdlp_version_at_least(version, YTDLP_VISIONOS_MIN_VERSION));
+    Some(if supports_visionos {
+        YOUTUBE_CLIENT_ARGS_TV_VISIONOS
+    } else {
+        YOUTUBE_CLIENT_ARGS_TV_DEFAULT
+    })
+}
+
+/// 已尝试过「回退默认客户端」解析的视频 URL（每个视频仅一次，避免多打请求）。
+static YOUTUBE_CLIENT_FALLBACK_TRIED: LazyLock<StdMutex<HashSet<String>>> =
+    LazyLock::new(|| StdMutex::new(HashSet::new()));
+
+/// 标记该视频已回退过默认客户端；返回 true 表示这是第一次尝试。
+fn claim_youtube_client_fallback(url: &str) -> bool {
+    YOUTUBE_CLIENT_FALLBACK_TRIED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(url.to_string())
+}
+
+/// 旧版 yt-dlp 缺少 visionos 客户端导致的解析失败提示。
+const YOUTUBE_OLD_YTDLP_CLIENT_HINT: &str = "当前 yt-dlp 版本过旧（缺少 visionos 客户端），请升级到 2026.08.19 或更新版本（或删除自定义 BILI_SYNC_YTDLP_PATH，让程序自动下载新版）";
+
+/// 该错误是否需要追加「yt-dlp 过旧」提示：只针对 `Requested format is not available`。
+fn youtube_error_needs_upgrade_hint(error: &anyhow::Error) -> bool {
+    format!("{:#}", error)
+        .to_ascii_lowercase()
+        .contains("requested format is not available")
+}
+
+/// 最终失败时给旧版 yt-dlp 追加可操作提示；版本达标或错误无关时原样返回。
+fn with_youtube_ytdlp_client_hint(error: anyhow::Error, version: Option<&str>) -> anyhow::Error {
+    let old_version = version.is_some_and(|version| !ytdlp_version_at_least(version, YTDLP_VISIONOS_MIN_VERSION));
+    if old_version && youtube_error_needs_upgrade_hint(&error) {
+        return error.context(YOUTUBE_OLD_YTDLP_CLIENT_HINT);
+    }
+    error
+}
+
 /// 解析外源媒体元数据；`with_cookies` 决定是否把当前凭证（YouTube Cookie 等）传给 yt-dlp。
 ///
-/// 匿名解析（`with_cookies = false`）只用于 YouTube 画质兜底（issue #294）：带 Cookie 时
-/// YouTube 可能只返回 HLS + 低分辨率混合流，匿名解析反而能拿到 http/https 分离流。
+/// 这里先按 yt-dlp 版本决定客户端组合，失败后再回退默认客户端；最终错误在旧版
+/// yt-dlp 上会追加「请升级」的可操作提示（issue #347）。
 async fn extract_ytdlp_metadata_with_cookies(
     url: &str,
     platform: &str,
     with_cookies: bool,
+) -> Result<ExternalMediaMetadata> {
+    let version = if is_youtube_url(url) {
+        ytdlp_version_cached().await
+    } else {
+        None
+    };
+    match extract_ytdlp_metadata_with_cookies_inner(url, platform, with_cookies, version.as_deref()).await {
+        Ok(metadata) => Ok(metadata),
+        Err(error) => Err(with_youtube_ytdlp_client_hint(error, version.as_deref())),
+    }
+}
+
+/// 解析外源媒体元数据；`with_cookies` 决定是否把当前凭证（YouTube Cookie 等）传给 yt-dlp。
+///
+/// 匿名解析（`with_cookies = false`）只用于 YouTube 画质兜底（issue #294）：带 Cookie 时
+/// YouTube 可能只返回 HLS + 低分辨率混合流，匿名解析反而能拿到 http/https 分离流。
+async fn extract_ytdlp_metadata_with_cookies_inner(
+    url: &str,
+    platform: &str,
+    with_cookies: bool,
+    version: Option<&str>,
 ) -> Result<ExternalMediaMetadata> {
     let is_youtube = is_youtube_url(url);
     // YouTube 自 2025 年底起，默认 web 客户端要么报 “The page needs to be reloaded”，
@@ -6155,11 +6272,43 @@ async fn extract_ytdlp_metadata_with_cookies(
     // 不依赖 PO Token/JS 运行时的 4K 兜底。三个客户端格式会合并，全局视频质量
     // 设置可据此选到 1440p/4K。
     let client_args = if is_youtube {
-        Some("youtube:player_client=web_embedded,web_safari,visionos")
+        youtube_client_args_for_version(version)
     } else {
         None
     };
-    let metadata = run_ytdlp_metadata(url, platform, client_args, with_cookies).await?;
+    // 旧版 yt-dlp 不认识 `visionos`（2026.08.19 才加入）时上面的组合会退化，
+    // 对部分视频直接报 `Requested format is not available`。这种情况下回退一次
+    // 「不传 extractor-args」的默认客户端；每个视频只回退一次。
+    let metadata = match run_ytdlp_metadata(url, platform, client_args, with_cookies).await {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            if !(is_youtube && client_args.is_some() && is_youtube_bot_wall_error(&error)) {
+                return Err(error);
+            }
+            if !claim_youtube_client_fallback(url) {
+                return Err(error);
+            }
+            warn!(
+                url = %url,
+                error = %format!("{:#}", error),
+                "YouTube 解析在指定客户端下失败，回退 yt-dlp 默认客户端重试（每视频一次）"
+            );
+            match run_ytdlp_metadata(url, platform, None, with_cookies).await {
+                Ok(metadata) => {
+                    info!(url = %url, "YouTube 解析已回退默认客户端并成功");
+                    metadata
+                }
+                Err(fallback_error) => {
+                    warn!(
+                        url = %url,
+                        error = %format!("{:#}", fallback_error),
+                        "YouTube 解析回退默认客户端后仍失败"
+                    );
+                    return Err(error);
+                }
+            }
+        }
+    };
     // web_embedded 对部分视频（尤其需要 PO Token/登录会话的高码率源）只返回
     // ≤1080p 格式。此时用备用客户端再解析一次（tv_embedded/tv 为传统兜底，
     // visionos 提供 4K 直链），取分辨率上限更高的一份，避免“设置 4K 却只能
@@ -6187,13 +6336,8 @@ async fn extract_ytdlp_metadata_with_cookies(
                     "web_embedded 仅返回最高 {}p 格式，尝试 tv_embedded/tv/visionos 获取更高码率（每视频仅一次）",
                     best_max
                 );
-                if let Ok(alt) = run_ytdlp_metadata(
-                    url,
-                    platform,
-                    Some("youtube:player_client=tv_embedded,tv,visionos"),
-                    with_cookies,
-                )
-                .await
+                if let Ok(alt) =
+                    run_ytdlp_metadata(url, platform, youtube_tv_client_args_for_version(version), with_cookies).await
                 {
                     let alt_max = youtube_max_format_height(&alt.formats);
                     if alt_max > best_max {
@@ -9517,6 +9661,7 @@ pub(crate) async fn ensure_ytdlp_available() -> Result<()> {
         let binary_path = managed_ytdlp_path(package);
         match download_and_install_ytdlp(package, &binary_path, Some(&version)).await {
             Ok(()) => {
+                invalidate_ytdlp_version_cache();
                 if let Some(new_version) = ytdlp_version_at(&binary_path).await {
                     info!(version = new_version, "yt-dlp 已自动升级并可用");
                 }
@@ -9538,6 +9683,7 @@ pub(crate) async fn ensure_ytdlp_available() -> Result<()> {
     // 完全没有 yt-dlp：全新安装（失败即报错，因为无旧版可回退）。
     let binary_path = managed_ytdlp_path(package);
     download_and_install_ytdlp(package, &binary_path, None).await?;
+    invalidate_ytdlp_version_cache();
     let version = ytdlp_version_at(&binary_path)
         .await
         .ok_or_else(|| anyhow!("yt-dlp 安装完成后执行校验失败：{}", binary_path.display()))?;
@@ -14465,5 +14611,73 @@ mod tests {
         assert!(message.contains("operation timed out"), "{message}");
         assert!(message.contains("error sending request"), "{message}");
         assert!(message.contains("手动放置提示"), "{message}");
+    }
+
+    #[test]
+    fn youtube_client_args_require_visionos_capable_version() {
+        assert_eq!(super::youtube_client_args_for_version(None), None);
+        assert_eq!(super::youtube_client_args_for_version(Some("2026.08.18")), None);
+        assert_eq!(
+            super::youtube_client_args_for_version(Some("2026.08.19")),
+            Some(super::YOUTUBE_CLIENT_ARGS_VISIONOS)
+        );
+        assert_eq!(
+            super::youtube_client_args_for_version(Some("2026.10.26")),
+            Some(super::YOUTUBE_CLIENT_ARGS_VISIONOS)
+        );
+    }
+
+    #[test]
+    fn youtube_tv_client_args_drop_visionos_on_old_version() {
+        assert_eq!(
+            super::youtube_tv_client_args_for_version(Some("2026.07.04")),
+            Some(super::YOUTUBE_CLIENT_ARGS_TV_DEFAULT)
+        );
+        let tv = super::youtube_tv_client_args_for_version(Some("2026.08.19")).expect("visionos 版本应有备用客户端");
+        assert!(tv.contains("visionos"), "{tv}");
+        assert!(tv.contains("tv_embedded"), "{tv}");
+    }
+
+    #[test]
+    fn youtube_old_ytdlp_hint_only_for_format_errors_on_old_version() {
+        let error = anyhow::anyhow!("ERROR: [youtube] wvREeZcX5Go: Requested format is not available");
+        let hinted = super::with_youtube_ytdlp_client_hint(error, Some("2026.07.04"));
+        let text = format!("{:#}", hinted);
+        assert!(text.contains("当前 yt-dlp 版本过旧"), "{text}");
+        assert!(text.contains("2026.08.19"), "{text}");
+
+        let error = anyhow::anyhow!("Requested format is not available");
+        let not_hinted = super::with_youtube_ytdlp_client_hint(error, Some("2026.08.19"));
+        assert!(!format!("{:#}", not_hinted).contains("当前 yt-dlp 版本过旧"));
+
+        let error = anyhow::anyhow!("network unreachable");
+        let unrelated = super::with_youtube_ytdlp_client_hint(error, Some("2026.07.04"));
+        assert!(!format!("{:#}", unrelated).contains("当前 yt-dlp 版本过旧"));
+    }
+
+    #[test]
+    fn youtube_error_needs_upgrade_hint_matches_default_client_failure() {
+        let error = anyhow::anyhow!("ERROR: Requested format is not available. Use --list-formats");
+        assert!(super::youtube_error_needs_upgrade_hint(&error));
+        let other = anyhow::anyhow!("Sign in to confirm you're not a bot");
+        assert!(!super::youtube_error_needs_upgrade_hint(&other));
+    }
+
+    #[test]
+    fn ytdlp_version_cache_can_be_reset_after_install() {
+        super::store_cached_ytdlp_version(Some("2026.08.19".to_string()));
+        assert_eq!(super::cached_ytdlp_version(), Some(Some("2026.08.19".to_string())));
+        super::invalidate_ytdlp_version_cache();
+        assert_eq!(super::cached_ytdlp_version(), None);
+    }
+
+    #[test]
+    fn youtube_client_fallback_is_claimed_once_per_url() {
+        let url = "https://www.youtube.com/watch?v=once-per-url";
+        assert!(super::claim_youtube_client_fallback(url));
+        assert!(!super::claim_youtube_client_fallback(url));
+        assert!(super::claim_youtube_client_fallback(
+            "https://www.youtube.com/watch?v=other"
+        ));
     }
 }
