@@ -48,8 +48,20 @@ use crate::utils::status::{PageStatus, VideoStatus, STATUS_OK, STATUS_UNAVAILABL
 use crate::utils::time_format::now_standard_string;
 
 const YTDLP_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
-const YTDLP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
-const YTDLP_RELEASE_BASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+/// yt-dlp 下载的总时长上限（默认 60 分钟）：国内直连 GitHub 往往只有十几 KB/s，
+/// 40MB 的 yt-dlp 要跑半小时以上，不能用整请求硬超时。
+const YTDLP_DOWNLOAD_TIMEOUT_DEFAULT_SECS: u64 = 60 * 60;
+/// 覆盖 yt-dlp 下载总时长上限（秒）的环境变量，非法值会 warn 后回落默认值。
+const YTDLP_DOWNLOAD_TIMEOUT_ENV: &str = "BILI_SYNC_YTDLP_DOWNLOAD_TIMEOUT_SECS";
+/// 下载进度日志的最小打印间隔。
+const YTDLP_DOWNLOAD_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(15);
+/// 下载停滞判定：超过这么久没收到任何数据就主动中止本次尝试，交给重试/续传换路。
+const YTDLP_DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(90);
+/// yt-dlp 默认下载源：r2d 公开分享直链（免鉴权，和官方发布的是同一份文件）。
+/// 国内直连 GitHub 往往只有十几 KB/s，40MB 的安装包要下半小时以上。
+const YTDLP_RELEASE_BASE_URL: &str = "https://r2d.dnof.net/files/tools/yt-dlp";
+/// GitHub 官方发布基址：r2d 镜像下载失败时的兜底源（做法同 aria2_downloader.rs 的国内镜像）。
+const YTDLP_OFFICIAL_RELEASE_BASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
 /// 镜像目录环境变量：非空时替换 yt-dlp 官方发布基址（需同时提供同名资产与 SHA2-256SUMS）。
 const YTDLP_MIRROR_BASE_ENV: &str = "BILI_SYNC_YTDLP_MIRROR_BASE";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
@@ -3276,7 +3288,10 @@ pub async fn process_scheduled_sources(
     }
     recover_interrupted_downloads(db).await?;
     if let Err(error) = ensure_ytdlp_available().await {
-        warn!(error = %error, "已配置 YouTube/抖音视频源，但 yt-dlp 自动安装失败；跳过本轮扫描");
+        warn!(
+            error = %format!("{:#}", error),
+            "已配置 YouTube/抖音视频源，但 yt-dlp 自动安装失败；跳过本轮扫描"
+        );
         return Ok(results);
     }
     let startup_round = EXTERNAL_STARTUP_SCAN_PENDING.swap(false, Ordering::SeqCst);
@@ -9712,10 +9727,238 @@ fn resolve_ytdlp_release_base_url(mirror_base: Option<&str>) -> String {
     normalize_download_base_url(mirror_base).unwrap_or_else(|| YTDLP_RELEASE_BASE_URL.to_string())
 }
 
-/// 读取 yt-dlp 镜像基址；未配置或为空时回退到官方发布基址。
+/// 读取 yt-dlp 镜像基址；未配置或为空时使用默认的 r2d 镜像。
 fn ytdlp_release_base_url() -> String {
     let configured = std::env::var(YTDLP_MIRROR_BASE_ENV).ok();
     resolve_ytdlp_release_base_url(configured.as_deref())
+}
+
+/// r2d 镜像下载失败后回退的 GitHub 官方基址；当前源已经是官方基址时不再回退。
+fn ytdlp_release_fallback_base(release_base: &str) -> Option<&'static str> {
+    let normalized = release_base.trim_end_matches('/');
+    (normalized != YTDLP_OFFICIAL_RELEASE_BASE_URL).then_some(YTDLP_OFFICIAL_RELEASE_BASE_URL)
+}
+
+/// 解析 yt-dlp 下载超时环境变量；未配置、非法或非正数时返回 None（由调用方回落默认值）。
+fn parse_ytdlp_download_timeout_secs(raw: Option<&str>) -> Option<u64> {
+    let value = raw?.trim();
+    let secs = value.parse::<u64>().ok()?;
+    (secs > 0).then_some(secs)
+}
+
+/// yt-dlp 下载总时长上限（环境变量可覆盖，非法值 warn 后回落默认值）。
+fn ytdlp_download_timeout() -> Duration {
+    let raw = std::env::var(YTDLP_DOWNLOAD_TIMEOUT_ENV).ok();
+    match parse_ytdlp_download_timeout_secs(raw.as_deref()) {
+        Some(secs) => Duration::from_secs(secs),
+        None => {
+            if raw.as_deref().is_some_and(|value| !value.trim().is_empty()) {
+                warn!(
+                    variable = YTDLP_DOWNLOAD_TIMEOUT_ENV,
+                    value = %raw.as_deref().unwrap_or_default(),
+                    default_secs = YTDLP_DOWNLOAD_TIMEOUT_DEFAULT_SECS,
+                    "yt-dlp 下载超时环境变量无效，使用默认值"
+                );
+            }
+            Duration::from_secs(YTDLP_DOWNLOAD_TIMEOUT_DEFAULT_SECS)
+        }
+    }
+}
+
+/// yt-dlp 下载中的临时文件名：与最终安装路径同目录，便于中断后续传。
+fn ytdlp_partial_path(binary_path: &Path) -> PathBuf {
+    binary_path.with_extension(if cfg!(windows) { "download.exe" } else { "download" })
+}
+
+/// 已有部分下载时的 Range 请求头；没有部分文件时返回 None。
+fn resume_byte_range(existing_len: u64) -> Option<String> {
+    (existing_len > 0).then(|| format!("bytes={existing_len}-"))
+}
+
+/// 解析 `Content-Range: bytes <start>-<end>/<total>` 里的总大小；`*` 或格式不符时返回 None。
+fn parse_content_range_total(value: &str) -> Option<u64> {
+    value.rsplit_once('/')?.1.trim().parse::<u64>().ok()
+}
+
+/// 续传时如何写入临时文件：206 且已有字节 → 追加；否则（200/416 回退）重建。
+#[derive(Debug, PartialEq, Eq)]
+enum YtDlpResumeWriteMode {
+    Append,
+    Overwrite,
+}
+
+fn resume_write_mode(status_code: u16, existing_len: u64) -> YtDlpResumeWriteMode {
+    if status_code == 206 && existing_len > 0 {
+        YtDlpResumeWriteMode::Append
+    } else {
+        YtDlpResumeWriteMode::Overwrite
+    }
+}
+
+/// 组装下载失败文案：带完整错误链（`{:#}`），能直接看到 `operation timed out` 之类的真实原因。
+fn ytdlp_download_failure_message(url: &str, error: &anyhow::Error, manual_hint: &str) -> String {
+    format!("下载 yt-dlp 失败：{url}\n原因：{error:#}\n{manual_hint}")
+}
+
+/// 分块计算文件 sha256，避免把几十 MB 的安装包读进内存。
+async fn sha256_file(path: &Path) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("打开 yt-dlp 下载文件失败：{}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .await
+            .with_context(|| format!("读取 yt-dlp 下载文件失败：{}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// 流式下载 yt-dlp 资产到 `<binary>.download`：不把整包读进内存，支持 Range 断点续传与进度日志。
+async fn download_ytdlp_asset_streaming(
+    client: &reqwest::Client,
+    asset_url: &str,
+    partial_path: &Path,
+    manual_hint: &str,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut existing_len = tokio::fs::metadata(partial_path)
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if existing_len > 0 {
+        info!(
+            path = %partial_path.display(),
+            bytes = existing_len,
+            "发现 yt-dlp 未下载完的临时文件，尝试断点续传"
+        );
+    }
+
+    let mut allow_restart = true;
+    loop {
+        let mut request = client.get(asset_url);
+        if let Some(range) = resume_byte_range(existing_len) {
+            request = request.header(reqwest::header::RANGE, range);
+        }
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("请求 yt-dlp 下载地址失败：{asset_url}；{manual_hint}"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 && allow_restart {
+            warn!(
+                path = %partial_path.display(),
+                "yt-dlp 续传请求被服务端拒绝（416），删除已下载部分后重新下载"
+            );
+            let _ = tokio::fs::remove_file(partial_path).await;
+            existing_len = 0;
+            allow_restart = false;
+            continue;
+        }
+        if !status.is_success() {
+            bail!(
+                "下载 yt-dlp 返回错误状态：{} {}；{manual_hint}",
+                status.as_u16(),
+                asset_url
+            );
+        }
+
+        let content_range_total = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range_total);
+        if status.as_u16() == 206 {
+            if let Some(total) = content_range_total {
+                if total < existing_len && allow_restart {
+                    warn!(
+                        path = %partial_path.display(),
+                        existing_bytes = existing_len,
+                        total_bytes = total,
+                        "yt-dlp 续传临时文件比服务器端文件还大（可能是旧版本残留），删除后重新下载"
+                    );
+                    let _ = tokio::fs::remove_file(partial_path).await;
+                    existing_len = 0;
+                    allow_restart = false;
+                    continue;
+                }
+            }
+        }
+        let total_bytes = match status.as_u16() {
+            206 => content_range_total.or_else(|| response.content_length().map(|len| existing_len + len)),
+            _ => response.content_length(),
+        };
+        let append = resume_write_mode(status.as_u16(), existing_len) == YtDlpResumeWriteMode::Append;
+        let mut file = if append {
+            tokio::fs::OpenOptions::new().append(true).open(partial_path).await
+        } else {
+            tokio::fs::File::create(partial_path).await
+        }
+        .with_context(|| {
+            format!(
+                "创建 yt-dlp 下载临时文件失败：{}；{manual_hint}",
+                partial_path.display()
+            )
+        })?;
+
+        let mut received = if append { existing_len } else { 0 };
+        let started = Instant::now();
+        let mut last_log = Instant::now();
+        let mut last_percent = total_bytes
+            .map(|total| received.saturating_mul(100).checked_div(total).unwrap_or(0))
+            .unwrap_or(0);
+        let mut body = response.bytes_stream();
+        loop {
+            let next = tokio::time::timeout(YTDLP_DOWNLOAD_STALL_TIMEOUT, body.next()).await;
+            let Some(chunk) = (match next {
+                Ok(chunk) => chunk,
+                Err(_) => bail!(
+                    "yt-dlp 下载停滞：{} 秒未收到数据（已下载 {} 字节会保留，重试时续传）；{manual_hint}",
+                    YTDLP_DOWNLOAD_STALL_TIMEOUT.as_secs(),
+                    received
+                ),
+            }) else {
+                break;
+            };
+            let chunk = chunk.with_context(|| format!("读取 yt-dlp 下载数据失败：{asset_url}"))?;
+            file.write_all(&chunk)
+                .await
+                .with_context(|| format!("写入 yt-dlp 下载临时文件失败：{}", partial_path.display()))?;
+            received += chunk.len() as u64;
+            let percent = total_bytes
+                .map(|total| received.saturating_mul(100).checked_div(total).unwrap_or(0))
+                .unwrap_or(0);
+            if last_log.elapsed() >= YTDLP_DOWNLOAD_PROGRESS_LOG_INTERVAL
+                || (total_bytes.is_some() && percent >= last_percent + 10)
+            {
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                let speed_kib = received as f64 / elapsed / 1024.0;
+                info!(
+                    path = %partial_path.display(),
+                    received_bytes = received,
+                    total_bytes = total_bytes.unwrap_or(0),
+                    percent,
+                    speed_kib = format!("{speed_kib:.1}"),
+                    "正在下载 yt-dlp"
+                );
+                last_log = Instant::now();
+                last_percent = percent;
+            }
+        }
+        file.flush()
+            .await
+            .with_context(|| format!("刷新 yt-dlp 下载临时文件失败：{}", partial_path.display()))?;
+        return Ok(());
+    }
 }
 
 async fn download_and_install_ytdlp(
@@ -9742,7 +9985,10 @@ async fn download_and_install_ytdlp_impl(
 
     let release_base = ytdlp_release_base_url();
     let asset_url = format!("{release_base}/{}", package.asset_name);
-    let checksums_url = format!("{release_base}/SHA2-256SUMS");
+    let mut release_bases = vec![release_base.clone()];
+    if let Some(fallback) = ytdlp_release_fallback_base(&release_base) {
+        release_bases.push(fallback.to_string());
+    }
     let manual_hint = format!(
         "若持续失败，可设置 {} 指向含同名资产与 SHA2-256SUMS 的镜像目录，或把 yt-dlp 手动放到 {}，或设置 BILI_SYNC_YTDLP_PATH 指向任意位置的可执行文件",
         YTDLP_MIRROR_BASE_ENV,
@@ -9769,7 +10015,7 @@ async fn download_and_install_ytdlp_impl(
     let build_client = |use_proxy: bool| -> Result<reqwest::Client> {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .timeout(YTDLP_DOWNLOAD_TIMEOUT)
+            .timeout(ytdlp_download_timeout())
             .user_agent(concat!("bili-sync-up/", env!("CARGO_PKG_VERSION")));
         if use_proxy {
             if let Some(proxy) = proxy.as_deref() {
@@ -9779,112 +10025,140 @@ async fn download_and_install_ytdlp_impl(
         }
         builder.build().context("创建 yt-dlp 下载客户端失败")
     };
+    // 最多尝试 3 次（首次 + 2 次重试）；配置了代理时按「代理 → 直连 → 代理」交替，
+    // 未配置代理则直连重试。已下载的字节保留在 `.download` 里，重试时自动 Range 续传。
     let attempts: Vec<bool> = if proxy.is_some() {
-        vec![true, false]
+        vec![true, false, true]
     } else {
-        vec![false]
+        vec![false, false, false]
     };
     let total_attempts = attempts.len();
-
     let mut last_error = None;
-    for (index, use_proxy) in attempts.into_iter().enumerate() {
-        let client = build_client(use_proxy)?;
-        let fetched = async {
-            let (asset_response, checksums_response) =
-                tokio::try_join!(client.get(&asset_url).send(), client.get(&checksums_url).send(),)
-                    .with_context(|| format!("请求 yt-dlp 发布文件失败（{release_base}）；{manual_hint}"))?;
-            let asset_bytes = asset_response
-                .error_for_status()
-                .with_context(|| format!("下载 yt-dlp 返回错误状态：{asset_url}；{manual_hint}"))?
-                .bytes()
-                .await
-                .context("读取 yt-dlp 下载内容失败")?;
-            let checksums = checksums_response
-                .error_for_status()
-                .with_context(|| format!("下载 yt-dlp 校验文件返回错误状态：{checksums_url}；{manual_hint}"))?
-                .text()
-                .await
-                .context("读取 yt-dlp 校验文件失败")?;
-            Ok::<_, anyhow::Error>((asset_bytes, checksums))
+    let temporary = ytdlp_partial_path(binary_path);
+    for (base_index, base) in release_bases.iter().enumerate() {
+        let asset_url = format!("{base}/{}", package.asset_name);
+        let checksums_url = format!("{base}/SHA2-256SUMS");
+        if base_index > 0 {
+            warn!(
+                url = %asset_url,
+                "yt-dlp 镜像下载失败，回退 GitHub 官方地址重试"
+            );
+        } else {
+            info!(base = %base, "yt-dlp 下载使用镜像基址");
         }
-        .await;
-        let (asset_bytes, checksums) = match fetched {
-            Ok(value) => value,
-            Err(error) => {
-                last_error = Some(error);
-                if index + 1 < total_attempts {
+        for (index, use_proxy) in attempts.iter().copied().enumerate() {
+            if index > 0 {
+                let backoff = if index == 1 {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(5)
+                };
+                info!(
+                    attempt = index + 1,
+                    total = total_attempts,
+                    backoff_secs = backoff.as_secs(),
+                    "yt-dlp 下载重试（保留已下载字节）"
+                );
+                tokio::time::sleep(backoff).await;
+            }
+            let client = build_client(use_proxy)?;
+            let fetched = async {
+                let checksums = client
+                    .get(checksums_url.as_str())
+                    .send()
+                    .await
+                    .with_context(|| format!("请求 yt-dlp 校验文件失败（{base}）；{manual_hint}"))?
+                    .error_for_status()
+                    .with_context(|| format!("下载 yt-dlp 校验文件返回错误状态：{checksums_url}；{manual_hint}"))?
+                    .text()
+                    .await
+                    .context("读取 yt-dlp 校验文件失败")?;
+                let expected = checksum_for_release_asset(&checksums, package.asset_name)
+                    .ok_or_else(|| anyhow!("yt-dlp 校验文件中缺少 {}；{manual_hint}", package.asset_name))?
+                    .to_string();
+                download_ytdlp_asset_streaming(&client, asset_url.as_str(), &temporary, &manual_hint).await?;
+                Ok::<_, anyhow::Error>(expected)
+            }
+            .await;
+            let expected = match fetched {
+                Ok(expected) => expected,
+                Err(error) => {
                     warn!(
-                        "yt-dlp {}下载失败，回退直连重试",
+                        error = %format!("{error:#}"),
+                        attempt = index + 1,
+                        "yt-dlp {}下载失败",
                         if use_proxy { "代理" } else { "直连" }
                     );
+                    last_error = Some(error);
+                    continue;
                 }
+            };
+
+            let actual = sha256_file(&temporary).await?;
+            if !actual.eq_ignore_ascii_case(&expected) {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                last_error = Some(anyhow!(
+                    "yt-dlp 文件校验失败：asset={}, expected={}, actual={}（已删除损坏的下载文件，下次重试会重新下载）",
+                    package.asset_name,
+                    expected,
+                    actual
+                ));
                 continue;
             }
-        };
 
-        let expected = checksum_for_release_asset(&checksums, package.asset_name)
-            .ok_or_else(|| anyhow!("yt-dlp 校验文件中缺少 {}；{manual_hint}", package.asset_name))?;
-        let actual = hex::encode(Sha256::digest(asset_bytes.as_ref()));
-        if !actual.eq_ignore_ascii_case(expected) {
-            bail!(
-                "yt-dlp 文件校验失败：asset={}, expected={}, actual={}",
-                package.asset_name,
-                expected,
-                actual
-            );
-        }
-
-        if let Some(archive_binary_name) = package.archive_binary_name {
-            install_ytdlp_zip(asset_bytes.as_ref(), binary_path, archive_binary_name).await?;
-            return Ok(());
-        }
-
-        let temporary = binary_path.with_extension(if cfg!(windows) { "download.exe" } else { "download" });
-        if let Err(error) = tokio::fs::write(&temporary, asset_bytes.as_ref()).await {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(error).with_context(|| format!("写入 yt-dlp 临时文件失败：{}", temporary.display()));
-        }
-        set_ytdlp_executable_permissions(&temporary).await?;
-        if let Err(probe_error) = ytdlp_version_attempt(&temporary).await {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            if allow_alternate {
-                if let Some(alternate) = alternate_ytdlp_package(package) {
-                    warn!(
-                        target = package.target_key,
-                        fallback_target = alternate.target_key,
-                        path = %temporary.display(),
-                        "下载的 yt-dlp 无法执行，改试另一套 libc 构建"
-                    );
-                    return Box::pin(download_and_install_ytdlp_impl(
-                        alternate,
-                        binary_path,
-                        old_version,
-                        false,
-                    ))
+            if let Some(archive_binary_name) = package.archive_binary_name {
+                let bytes = tokio::fs::read(&temporary)
                     .await
-                    .with_context(|| {
-                        format!(
+                    .with_context(|| format!("读取 yt-dlp 下载文件失败：{}", temporary.display()))?;
+                let _ = tokio::fs::remove_file(&temporary).await;
+                install_ytdlp_zip(&bytes, binary_path, archive_binary_name).await?;
+                return Ok(());
+            }
+
+            set_ytdlp_executable_permissions(&temporary).await?;
+            if let Err(probe_error) = ytdlp_version_attempt(&temporary).await {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                if allow_alternate {
+                    if let Some(alternate) = alternate_ytdlp_package(package) {
+                        warn!(
+                            target = package.target_key,
+                            fallback_target = alternate.target_key,
+                            path = %temporary.display(),
+                            "下载的 yt-dlp 无法执行，改试另一套 libc 构建"
+                        );
+                        return Box::pin(download_and_install_ytdlp_impl(
+                            alternate,
+                            binary_path,
+                            old_version,
+                            false,
+                        ))
+                        .await
+                        .with_context(|| {
+                            format!(
                             "下载的 yt-dlp 无法执行（已回退 {} 构建仍失败）：{probe_error}；{YTDLP_LIBC_LOADER_HINT}",
                             alternate.target_key
                         )
-                    });
+                        });
+                    }
                 }
+                bail!(
+                    "下载的 yt-dlp 无法执行：{}（{probe_error}）；{YTDLP_LIBC_LOADER_HINT}",
+                    temporary.display()
+                );
             }
-            bail!(
-                "下载的 yt-dlp 无法执行：{}（{probe_error}）；{YTDLP_LIBC_LOADER_HINT}",
-                temporary.display()
-            );
+            replace_file(&temporary, binary_path)
+                .await
+                .with_context(|| format!("安装 yt-dlp 失败：{}", binary_path.display()))?;
+            return Ok(());
         }
-        replace_file(&temporary, binary_path)
-            .await
-            .with_context(|| format!("安装 yt-dlp 失败：{}", binary_path.display()))?;
-        return Ok(());
     }
 
-    match last_error {
-        Some(error) => Err(error).with_context(|| format!("yt-dlp 下载失败；{manual_hint}")),
-        None => bail!("yt-dlp 下载失败；{manual_hint}"),
-    }
+    let message = match last_error {
+        Some(error) => ytdlp_download_failure_message(&asset_url, &error, &manual_hint),
+        None => format!("下载 yt-dlp 失败：{asset_url}；{manual_hint}"),
+    };
+    warn!("{message}");
+    Err(anyhow!(message))
 }
 
 async fn install_ytdlp_zip(bytes: &[u8], binary_path: &Path, archive_binary_name: &str) -> Result<()> {
@@ -13496,15 +13770,49 @@ mod tests {
         );
     }
 
-    /// 未配置或配置为空时回退到官方发布基址。
+    /// 未配置或配置为空时使用默认的 r2d 镜像基址（国内可直连，GitHub 仅兜底）。
     #[test]
-    fn ytdlp_release_base_url_falls_back_to_official_release() {
+    fn ytdlp_release_base_url_defaults_to_r2d_mirror() {
         for mirror in [None, Some(""), Some("   "), Some("/")] {
             assert_eq!(
                 super::resolve_ytdlp_release_base_url(mirror),
                 super::YTDLP_RELEASE_BASE_URL
             );
         }
+        assert_eq!(super::YTDLP_RELEASE_BASE_URL, "https://r2d.dnof.net/files/tools/yt-dlp");
+        assert_eq!(
+            format!("{}/{}", super::resolve_ytdlp_release_base_url(None), "yt-dlp_linux"),
+            "https://r2d.dnof.net/files/tools/yt-dlp/yt-dlp_linux"
+        );
+    }
+
+    /// 镜像下载失败时回退 GitHub 官方地址；默认源与自定义镜像都要能回退，官方源本身不重复回退。
+    #[test]
+    fn ytdlp_release_fallback_base_targets_official_github() {
+        assert_eq!(
+            super::ytdlp_release_fallback_base(super::YTDLP_RELEASE_BASE_URL),
+            Some(super::YTDLP_OFFICIAL_RELEASE_BASE_URL)
+        );
+        assert_eq!(
+            super::ytdlp_release_fallback_base("https://mirror.example.com/yt-dlp/"),
+            Some(super::YTDLP_OFFICIAL_RELEASE_BASE_URL)
+        );
+        assert_eq!(
+            super::ytdlp_release_fallback_base(super::YTDLP_OFFICIAL_RELEASE_BASE_URL),
+            None
+        );
+        assert_eq!(
+            super::ytdlp_release_fallback_base("https://github.com/yt-dlp/yt-dlp/releases/latest/download/"),
+            None
+        );
+        assert_eq!(
+            format!(
+                "{}/{}",
+                super::ytdlp_release_fallback_base(super::YTDLP_RELEASE_BASE_URL).unwrap(),
+                "yt-dlp_linux"
+            ),
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+        );
     }
 
     /// 回归：目标轨本身已是双语时，旧实现删掉两个临时文件后直接 `return Ok(())`，
@@ -14114,5 +14422,48 @@ mod tests {
             Some("libz.so.1: failed to map segment")
         );
         assert_eq!(super::first_non_empty_line("   \n\t\n"), None);
+    }
+
+    #[test]
+    fn parse_ytdlp_download_timeout_secs_falls_back_for_invalid_values() {
+        assert_eq!(super::parse_ytdlp_download_timeout_secs(None), None);
+        assert_eq!(super::parse_ytdlp_download_timeout_secs(Some("  ")), None);
+        assert_eq!(super::parse_ytdlp_download_timeout_secs(Some("abc")), None);
+        assert_eq!(super::parse_ytdlp_download_timeout_secs(Some("0")), None);
+        assert_eq!(super::parse_ytdlp_download_timeout_secs(Some(" 7200 ")), Some(7200));
+    }
+
+    #[test]
+    fn content_range_total_parses_total_size() {
+        assert_eq!(super::parse_content_range_total("bytes 0-99/1234"), Some(1234));
+        assert_eq!(super::parse_content_range_total("bytes 100-199/1234"), Some(1234));
+        assert_eq!(super::parse_content_range_total("bytes 0-99/*"), None);
+        assert_eq!(super::parse_content_range_total(""), None);
+    }
+
+    #[test]
+    fn resume_byte_range_only_set_for_partial_files() {
+        assert_eq!(super::resume_byte_range(0), None);
+        assert_eq!(super::resume_byte_range(1).as_deref(), Some("bytes=1-"));
+        assert_eq!(super::resume_byte_range(41_184_064).as_deref(), Some("bytes=41184064-"));
+    }
+
+    #[test]
+    fn resume_write_mode_appends_only_for_partial_content() {
+        assert_eq!(super::resume_write_mode(206, 100), super::YtDlpResumeWriteMode::Append);
+        assert_eq!(super::resume_write_mode(206, 0), super::YtDlpResumeWriteMode::Overwrite);
+        assert_eq!(
+            super::resume_write_mode(200, 100),
+            super::YtDlpResumeWriteMode::Overwrite
+        );
+    }
+
+    #[test]
+    fn download_failure_message_keeps_error_chain_and_hint() {
+        let error = anyhow::anyhow!("error sending request").context("operation timed out");
+        let message = super::ytdlp_download_failure_message("https://example.com/yt-dlp", &error, "手动放置提示");
+        assert!(message.contains("operation timed out"), "{message}");
+        assert!(message.contains("error sending request"), "{message}");
+        assert!(message.contains("手动放置提示"), "{message}");
     }
 }
