@@ -3884,6 +3884,8 @@ async fn extract_tiktok_media_detail_inner(url: &str, attempts: usize) -> Result
         music_urls: Vec::new(),
         creators: None,
         slides: Vec::new(),
+        live_status: None,
+        was_live: None,
     })
 }
 
@@ -3955,6 +3957,8 @@ fn tiktok_photo_metadata(
         music_urls,
         creators: None,
         slides: Vec::new(),
+        live_status: None,
+        was_live: None,
     }
 }
 
@@ -4183,6 +4187,8 @@ pub(crate) async fn fetch_tiktok_photo_via_tikwm(video_url: &str) -> Result<Opti
         music_urls,
         creators: None,
         slides: Vec::new(),
+        live_status: None,
+        was_live: None,
     }))
 }
 
@@ -4317,6 +4323,8 @@ fn tikwm_video_metadata_from_payload(payload: &serde_json::Value, video_url: &st
         slides: Vec::new(),
         music_urls: Vec::new(),
         creators: None,
+        live_status: None,
+        was_live: None,
     })
 }
 
@@ -4514,6 +4522,8 @@ fn tiktok_embed_photo_metadata(
         music_urls: tiktok_embed_music_urls(video_data),
         creators: None,
         slides: Vec::new(),
+        live_status: None,
+        was_live: None,
     }
 }
 
@@ -4590,6 +4600,8 @@ fn tiktok_embed_video_metadata(video_data: &serde_json::Value, fallback_id: &str
         music_urls: Vec::new(),
         creators: None,
         slides: Vec::new(),
+        live_status: None,
+        was_live: None,
     }
 }
 

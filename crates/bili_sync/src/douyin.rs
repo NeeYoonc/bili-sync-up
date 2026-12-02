@@ -4720,6 +4720,8 @@ async fn extract_metadata_native(
         slides,
         music_urls,
         creators: None,
+        live_status: None,
+        was_live: None,
     })
 }
 

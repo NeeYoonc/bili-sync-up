@@ -4630,6 +4630,31 @@ async fn download_video(
                 return Ok(());
             }
             Err(error) => {
+                // YouTube 直播中/尚未开播/回放生成中：不能当成普通下载失败（重试 4 次后标
+                // failed、用户还得手动重置）。这里保持 pending、不涨重试次数，等直播结束/
+                // 回放生成后由下一轮扫描自动下载。
+                if let Some(live) = error.downcast_ref::<YoutubeLiveWaitError>() {
+                    active.download_status = Set("pending".to_string());
+                    active.error_message = Set(Some(format!(
+                        "{}，已推迟下载，回放生成后会自动重试（无需手动重置）",
+                        live.message
+                    )));
+                    active.updated_at = Set(now_standard_string());
+                    video = active.update(db).await?;
+                    info!(
+                        platform = platform_label,
+                        source_id = source.id,
+                        youtube_id = %video.youtube_id,
+                        "{}视频源「{}」视频「{}」：{}，本轮跳过，等回放生成后自动重试",
+                        platform_label,
+                        source.name,
+                        video.title,
+                        live.message
+                    );
+                    notify_videos_changed();
+                    notify_queue_status_changed();
+                    return Ok(());
+                }
                 let retry_count = video.retry_count.saturating_add(1);
                 let error_text = error.to_string();
                 let chained = format!("{:#}", error);
@@ -5339,6 +5364,51 @@ fn should_select_external_streams(media_exists: bool, is_slideshow: bool) -> boo
     !media_exists && !is_slideshow
 }
 
+/// 直播中/尚未开播/回放生成中：本轮先不下载。
+///
+/// yt-dlp 对这三类作品只返回 HLS 格式（`protocol=m3u8_native`），仓库的音视频流选择只接受
+/// http(s) 直链，继续走下载只会报「未返回可用的音视频流」并按普通失败重试到耗尽。
+fn youtube_live_wait_reason(live_status: Option<&str>) -> Option<&'static str> {
+    match live_status {
+        Some("is_live") => Some("直播进行中"),
+        Some("is_upcoming") => Some("直播尚未开始"),
+        Some("post_live") => Some("回放生成中"),
+        _ => None,
+    }
+}
+
+/// 从 yt-dlp 的错误文本里识别直播相关失败（部分直播状态 yt-dlp 直接报错、不返回 JSON）。
+///
+/// 只匹配 yt-dlp 的稳定英文提示；普通网络错误、403、超时不应命中，避免把真失败误判成延期。
+fn youtube_live_wait_reason_from_error(error_text: &str) -> Option<&'static str> {
+    let upcoming = ["This live event will begin", "This video will be available in"];
+    if upcoming.iter().any(|needle| error_text.contains(needle)) {
+        Some("直播尚未开始")
+    } else if error_text.contains("live event will end") {
+        Some("直播进行中")
+    } else {
+        None
+    }
+}
+
+/// 「直播中 / 尚未开播 / 回放生成中」的延期信号。
+///
+/// `download_youtube_media` 用它作为错误返回；`download_video` 通过 `downcast_ref` 识别后
+/// 保持 `pending`、不增加重试次数，等回放生成后由下一轮扫描自动重试。
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct YoutubeLiveWaitError {
+    message: String,
+}
+
+impl YoutubeLiveWaitError {
+    fn new(reason: &'static str) -> Self {
+        Self {
+            message: reason.to_string(),
+        }
+    }
+}
+
 async fn download_youtube_media(
     downloader: &UnifiedDownloader,
     source: &youtube_source::Model,
@@ -5388,6 +5458,8 @@ async fn download_youtube_media(
                 music_urls: Vec::new(),
                 creators: None,
                 slides: Vec::new(),
+                live_status: None,
+                was_live: None,
             };
             let placeholder_title = video.title.clone();
             let placeholder_uploader = if video.uploader.trim().is_empty() {
@@ -5433,8 +5505,39 @@ async fn download_youtube_media(
                 skipped: false,
             });
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            // 尚未开播/刚结束的直播，yt-dlp 有时直接报错而不是返回 JSON；用稳定英文提示兜底，
+            // 同样按「推迟下载」处理，避免被当成普通失败耗尽重试次数。
+            if source_platform(source) == "youtube" {
+                if let Some(reason) = youtube_live_wait_reason_from_error(&format!("{:#}", error)) {
+                    return Err(YoutubeLiveWaitError::new(reason).into());
+                }
+            }
+            return Err(error);
+        }
     };
+    // YouTube 直播中/尚未开播/回放生成中：yt-dlp 只返回 HLS 格式，后面的流选择必然失败，
+    // 会被当成普通下载失败一直重试。这里在画质兜底与流选择之前先识别，交给 `download_video`
+    // 保持 pending，等直播结束/回放生成后自动重试。
+    let live_wait_reason = if source_platform(source) == "youtube" {
+        youtube_live_wait_reason(metadata.live_status.as_deref())
+    } else {
+        None
+    };
+    if let Some(reason) = live_wait_reason {
+        debug!(
+            platform,
+            source_id = source.id,
+            youtube_id = %video.youtube_id,
+            live_status = ?metadata.live_status,
+            was_live = ?metadata.was_live,
+            "{}视频「{}」{}，本轮推迟下载，等回放生成后自动重试",
+            platform,
+            video.title,
+            reason
+        );
+        return Err(YoutubeLiveWaitError::new(reason).into());
+    }
     let filter_option = source
         .filter_option
         .as_ref()
@@ -11393,6 +11496,125 @@ pub(crate) async fn migrate_legacy_youtube_credentials() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// yt-dlp 的 `live_status` 与「是否推迟下载」的映射：只有直播中/未开播/回放生成中推迟。
+    #[test]
+    fn youtube_live_status_maps_to_defer_reason() {
+        assert_eq!(super::youtube_live_wait_reason(Some("is_live")), Some("直播进行中"));
+        assert_eq!(
+            super::youtube_live_wait_reason(Some("is_upcoming")),
+            Some("直播尚未开始")
+        );
+        assert_eq!(super::youtube_live_wait_reason(Some("post_live")), Some("回放生成中"));
+        assert_eq!(
+            super::youtube_live_wait_reason(Some("not_live")),
+            None,
+            "普通视频不应推迟下载"
+        );
+        assert_eq!(
+            super::youtube_live_wait_reason(Some("was_live")),
+            None,
+            "回放已生成的直播应正常下载"
+        );
+        assert_eq!(
+            super::youtube_live_wait_reason(None),
+            None,
+            "平台没返回直播状态时不能推迟"
+        );
+    }
+
+    #[test]
+    fn youtube_live_error_phrases_map_to_defer_reason() {
+        assert_eq!(
+            super::youtube_live_wait_reason_from_error("ERROR: This live event will begin in 3 hours"),
+            Some("直播尚未开始")
+        );
+        assert_eq!(
+            super::youtube_live_wait_reason_from_error("ERROR: The live event will end in 2 hours"),
+            Some("直播进行中")
+        );
+        assert_eq!(
+            super::youtube_live_wait_reason_from_error("This video will be available in 5 hours"),
+            Some("直播尚未开始")
+        );
+    }
+
+    #[test]
+    fn youtube_ordinary_errors_are_not_live_defer() {
+        assert_eq!(
+            super::youtube_live_wait_reason_from_error("ERROR: operation timed out"),
+            None,
+            "普通网络错误不能当成直播延期"
+        );
+        assert_eq!(
+            super::youtube_live_wait_reason_from_error("HTTP Error 403: Forbidden"),
+            None,
+            "403 等真失败仍走常规重试"
+        );
+        assert_eq!(
+            super::youtube_live_wait_reason_from_error("Requested format is not available"),
+            None,
+            "格式不可用是真失败，不应推迟"
+        );
+    }
+
+    #[test]
+    fn youtube_live_wait_error_survives_anyhow_context() {
+        let error = anyhow::Error::new(super::YoutubeLiveWaitError::new("直播进行中")).context("外层包装");
+        let live = error
+            .downcast_ref::<super::YoutubeLiveWaitError>()
+            .expect("download_video 必须能从错误链里认出直播延期信号");
+        assert_eq!(live.message, "直播进行中");
+    }
+
+    /// 直播判定必须在流选择之前：直播只有 HLS 格式，流选择必然失败。
+    #[test]
+    fn youtube_live_check_runs_before_stream_selection() {
+        let source = include_str!("youtube.rs");
+        let prod = source.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(source);
+        let function = &prod[prod.find("async fn download_youtube_media(").expect("缺少下载入口")..];
+        let live_check = function
+            .find("youtube_live_wait_reason(metadata.live_status.as_deref())")
+            .expect("元数据解析成功后应判定直播状态");
+        let stream_selection = function
+            .find("select_youtube_streams(&metadata.formats")
+            .expect("应进入音视频流选择");
+        assert!(
+            live_check < stream_selection,
+            "直播判定必须早于流选择，否则直播会被当普通下载失败"
+        );
+        assert!(
+            function[live_check..stream_selection].contains("YoutubeLiveWaitError::new"),
+            "直播命中时应返回延期信号，而不是普通错误"
+        );
+    }
+
+    /// 直播延期分支：保持 pending、不涨重试次数、只打一条 info，并且位于抖音失败分流之前。
+    #[test]
+    fn youtube_live_defer_branch_keeps_pending() {
+        let source = include_str!("youtube.rs");
+        let prod = source.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(source);
+        let branch_start = prod
+            .find("if let Some(live) = error.downcast_ref::<YoutubeLiveWaitError>()")
+            .expect("download_video 失败分支应识别直播延期信号");
+        let rest = &prod[branch_start..];
+        let regular_retry = rest
+            .find("let retry_count = video.retry_count.saturating_add(1);")
+            .expect("普通失败分支仍应累计重试次数");
+        let branch = &rest[..regular_retry];
+        assert!(!branch.contains("retry_count"), "直播延期不应增加重试次数：{branch}");
+        assert!(
+            !branch.contains("warn!"),
+            "直播延期只应打一条 info，避免每轮刷屏：{branch}"
+        );
+        assert!(
+            branch.contains("download_status = Set(\"pending\""),
+            "直播延期应把下载状态保持为 pending：{branch}"
+        );
+        assert!(branch.contains("return Ok(())"), "直播延期应结束本轮下载：{branch}");
+        let plan_douyin = rest.find("plan_douyin_failure(").expect("应进入抖音失败分流");
+        assert!(regular_retry < plan_douyin, "直播延期分支必须位于抖音失败分流之前");
+    }
+
     #[test]
     fn douyin_risk_control_skips_round_instead_of_four_retries() {
         assert_eq!(
@@ -12864,6 +13086,8 @@ mod tests {
             music_urls: Vec::new(),
             creators: None,
             slides: Vec::new(),
+            live_status: None,
+            was_live: None,
         };
         let path = super::youtube_output_path(&source, &video, &metadata, "第三集标题", "作者").unwrap();
         let expected = Path::new("F:/Downloads/测试")
@@ -12914,6 +13138,8 @@ mod tests {
             music_urls: Vec::new(),
             creators: None,
             slides: Vec::new(),
+            live_status: None,
+            was_live: None,
         };
 
         // 标题里的 #话题 只影响落盘名，不进NFO
@@ -13036,6 +13262,8 @@ mod tests {
             music_urls: Vec::new(),
             creators: None,
             slides: Vec::new(),
+            live_status: None,
+            was_live: None,
         };
         let title = "怎么不是最权威的大合唱呢 #乐意效劳 #kocchinokento #抖音音乐年终狂想 #抖音音乐年终接力赛";
         let path = super::youtube_output_path(&source, &video, &metadata, title, "白铭").unwrap();
@@ -13084,6 +13312,8 @@ mod tests {
             music_urls: Vec::new(),
             creators: None,
             slides: Vec::new(),
+            live_status: None,
+            was_live: None,
         };
         let long_title = "长".repeat(300);
         let path = super::youtube_output_path(&source, &video, &metadata, &long_title, "作者").unwrap();
@@ -13564,6 +13794,8 @@ mod tests {
             slides: Vec::new(),
             music_urls: Vec::new(),
             creators: None,
+            live_status: None,
+            was_live: None,
         }
     }
 
