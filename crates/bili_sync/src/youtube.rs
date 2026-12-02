@@ -11559,8 +11559,6 @@ mod tests {
 
     #[test]
     fn youtube_live_wait_error_survives_anyhow_context() {
-        use anyhow::Context;
-
         let error = anyhow::Error::new(super::YoutubeLiveWaitError::new("直播进行中")).context("外层包装");
         let live = error
             .downcast_ref::<super::YoutubeLiveWaitError>()
