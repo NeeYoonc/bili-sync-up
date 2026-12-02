@@ -48,6 +48,16 @@ pub(crate) struct ExternalMediaMetadata {
     /// 非联合投稿或 yt-dlp 未返回该字段时为空。
     #[serde(default)]
     pub(crate) creators: Option<Vec<String>>,
+    /// yt-dlp 返回的直播状态（`live_status`）：`not_live` / `is_live` / `is_upcoming` /
+    /// `post_live` / `was_live`。直播中、尚未开播和回放生成中时 yt-dlp 只提供 HLS 格式
+    /// （`protocol=m3u8_native`），普通音视频流选择会把它们全部过滤掉；下载链路据此把任务
+    /// 推迟到直播结束/回放生成后再下，而不是当成普通下载失败。非 YouTube 平台通常为空。
+    #[serde(default)]
+    pub(crate) live_status: Option<String>,
+    /// 该作品是否曾经是直播（yt-dlp `was_live`）。仅用于日志与排查：
+    /// 直播结束且回放已生成（`was_live=true`）的视频应当正常下载。
+    #[serde(default)]
+    pub(crate) was_live: Option<bool>,
 }
 
 /// 图集作品里的一个「段」：抖音图集可以混排图片与视频片段
@@ -170,6 +180,26 @@ mod tests {
         assert!(metadata.images.is_empty());
         assert!(metadata.is_slideshow());
         assert!(metadata.slideshow_segments()[0].is_video());
+    }
+
+    /// yt-dlp 会给直播中的视频返回 `live_status`；字段缺失时必须按普通视频处理，
+    /// 不能因为新增字段让老缓存/其它平台的元数据反序列化失败。
+    #[test]
+    fn parses_ytdlp_live_status_fields() {
+        let metadata = metadata_from_json(serde_json::json!({
+            "id": "live-1",
+            "live_status": "post_live",
+            "was_live": true,
+        }));
+        assert_eq!(metadata.live_status.as_deref(), Some("post_live"));
+        assert_eq!(metadata.was_live, Some(true));
+    }
+
+    #[test]
+    fn live_status_fields_are_optional() {
+        let metadata = metadata_from_json(serde_json::json!({ "id": "1" }));
+        assert!(metadata.live_status.is_none());
+        assert!(metadata.was_live.is_none());
     }
 
     /// 普通视频既没有原图也没有段，不应被当成幻灯片。
