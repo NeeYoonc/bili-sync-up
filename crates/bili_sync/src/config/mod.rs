@@ -1198,11 +1198,7 @@ mod tests {
     #[test]
     fn sanitize_paused_scan_platforms_cleans_config() {
         let mut config = Config {
-            paused_scan_platforms: vec![
-                " TikTok ".to_string(),
-                "unknown".to_string(),
-                "tiktok".to_string(),
-            ],
+            paused_scan_platforms: vec![" TikTok ".to_string(), "unknown".to_string(), "tiktok".to_string()],
             ..Default::default()
         };
         config.sanitize_paused_scan_platforms();

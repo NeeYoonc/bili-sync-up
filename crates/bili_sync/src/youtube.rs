@@ -2165,10 +2165,7 @@ pub(crate) fn source_platform(source: &youtube_source::Model) -> &'static str {
 }
 
 /// 该外源所属平台是否暂停了自动监控。
-pub(crate) fn is_external_source_scan_paused(
-    paused_platforms: &[String],
-    source: &youtube_source::Model,
-) -> bool {
+pub(crate) fn is_external_source_scan_paused(paused_platforms: &[String], source: &youtube_source::Model) -> bool {
     crate::config::is_scan_platform_paused(paused_platforms, source_platform(source))
 }
 
@@ -3434,13 +3431,7 @@ pub async fn process_scheduled_sources(
     if TASK_CONTROLLER.is_paused() {
         return Ok(results);
     }
-    download_pending(
-        db,
-        downloader.clone(),
-        concurrent_limit.max(1),
-        paused_scan_platforms,
-    )
-    .await?;
+    download_pending(db, downloader.clone(), concurrent_limit.max(1), paused_scan_platforms).await?;
     Ok(results)
 }
 
@@ -4259,9 +4250,7 @@ async fn download_pending(
         .collect();
     let videos = videos
         .into_iter()
-        .filter(|video| {
-            enabled_source_ids.contains(&video.source_id) && !paused_source_ids.contains(&video.source_id)
-        })
+        .filter(|video| enabled_source_ids.contains(&video.source_id) && !paused_source_ids.contains(&video.source_id))
         .collect::<Vec<_>>();
     if videos.is_empty() {
         return Ok(());

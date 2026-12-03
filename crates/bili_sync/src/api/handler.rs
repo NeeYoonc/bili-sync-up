@@ -12985,8 +12985,7 @@ mod config_update_tests {
         use crate::api::request::UpdateConfigRequest;
 
         let paused: UpdateConfigRequest =
-            serde_json::from_str(r#"{"paused_scan_platforms": ["youtube", "douyin"]}"#)
-                .expect("应能解析暂停平台列表");
+            serde_json::from_str(r#"{"paused_scan_platforms": ["youtube", "douyin"]}"#).expect("应能解析暂停平台列表");
         assert_eq!(
             paused.paused_scan_platforms,
             Some(vec!["youtube".to_string(), "douyin".to_string()])
