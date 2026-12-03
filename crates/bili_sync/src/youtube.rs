@@ -2154,7 +2154,7 @@ fn is_douyin_source(source: &youtube_source::Model) -> bool {
     source.source_type.starts_with("douyin")
 }
 
-fn source_platform(source: &youtube_source::Model) -> &'static str {
+pub(crate) fn source_platform(source: &youtube_source::Model) -> &'static str {
     if is_douyin_source(source) {
         "douyin"
     } else if crate::tiktok::is_tiktok_source(source) {
@@ -2162,6 +2162,14 @@ fn source_platform(source: &youtube_source::Model) -> &'static str {
     } else {
         "youtube"
     }
+}
+
+/// 该外源所属平台是否暂停了自动监控。
+pub(crate) fn is_external_source_scan_paused(
+    paused_platforms: &[String],
+    source: &youtube_source::Model,
+) -> bool {
+    crate::config::is_scan_platform_paused(paused_platforms, source_platform(source))
 }
 
 pub(crate) fn source_platform_label(source: &youtube_source::Model) -> &'static str {
@@ -3277,12 +3285,31 @@ pub async fn process_scheduled_sources(
     db: &DatabaseConnection,
     downloader: Arc<UnifiedDownloader>,
     concurrent_limit: usize,
+    paused_scan_platforms: &[String],
 ) -> Result<Vec<SourceScanResult>> {
-    let sources = youtube_source::Entity::find()
+    let all_sources = youtube_source::Entity::find()
         .filter(youtube_source::Column::Enabled.eq(true))
         .all(db)
         .await?;
     let mut results: Vec<SourceScanResult> = Vec::new();
+    let mut paused_labels: Vec<&'static str> = Vec::new();
+    let sources = all_sources
+        .into_iter()
+        .filter(|source| {
+            if is_external_source_scan_paused(paused_scan_platforms, source) {
+                let label = source_platform_label(source);
+                if !paused_labels.contains(&label) {
+                    paused_labels.push(label);
+                }
+                false
+            } else {
+                true
+            }
+        })
+        .collect::<Vec<_>>();
+    for label in paused_labels {
+        info!("{}平台监控已暂停，跳过扫描", label);
+    }
     if sources.is_empty() {
         return Ok(results);
     }
@@ -3407,7 +3434,13 @@ pub async fn process_scheduled_sources(
     if TASK_CONTROLLER.is_paused() {
         return Ok(results);
     }
-    download_pending(db, downloader.clone(), concurrent_limit.max(1)).await?;
+    download_pending(
+        db,
+        downloader.clone(),
+        concurrent_limit.max(1),
+        paused_scan_platforms,
+    )
+    .await?;
     Ok(results)
 }
 
@@ -4196,6 +4229,7 @@ async fn download_pending(
     db: &DatabaseConnection,
     downloader: Arc<UnifiedDownloader>,
     concurrent_limit: usize,
+    paused_scan_platforms: &[String],
 ) -> Result<()> {
     let videos = youtube_video::Entity::find()
         .filter(youtube_video::Column::DownloadStatus.eq("pending"))
@@ -4215,9 +4249,19 @@ async fn download_pending(
         .into_iter()
         .map(|source| source.id)
         .collect();
+    // 暂停监控的平台不下载待处理视频：否则即使不扫描，也会继续请求该平台。
+    let paused_source_ids: HashSet<i32> = youtube_source::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .filter(|source| is_external_source_scan_paused(paused_scan_platforms, source))
+        .map(|source| source.id)
+        .collect();
     let videos = videos
         .into_iter()
-        .filter(|video| enabled_source_ids.contains(&video.source_id))
+        .filter(|video| {
+            enabled_source_ids.contains(&video.source_id) && !paused_source_ids.contains(&video.source_id)
+        })
         .collect::<Vec<_>>();
     if videos.is_empty() {
         return Ok(());

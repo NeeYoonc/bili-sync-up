@@ -1134,6 +1134,7 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
             optimized_connection.as_ref(),
             shared_downloader,
             config.concurrent_limit.video,
+            &config.paused_scan_platforms,
         )
         .await;
         TASK_CONTROLLER.set_scanning(false);
@@ -1248,6 +1249,11 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
         let mut scan_collector = ScanCollector::new();
 
         'inner: {
+            // 平台监控开关：B站平台被暂停时，整轮跳过 B站源的扫描与下载（外源已在上面跑完）。
+            if config.is_scan_platform_paused(crate::config::SCAN_PLATFORM_BILIBILI) {
+                info!("B站平台监控已暂停，跳过 B站源扫描与下载");
+                break 'inner;
+            }
             // 如果没有启用的视频源，跳过扫描
             if due_sources_count == 0 {
                 debug!("没有启用的视频源，跳过本轮扫描");

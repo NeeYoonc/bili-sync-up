@@ -155,6 +155,8 @@ pub struct UpdateConfigTask {
     pub auto_reorganize_pages: Option<bool>,
     // 文件名严格清洗：去掉标题里的 emoji、颜文字等特殊字符
     pub filename_strict_cleaning: Option<bool>,
+    /// 暂停自动监控的平台（bilibili / youtube / douyin / tiktok）
+    pub paused_scan_platforms: Option<Vec<String>>,
     /// 下载暂存目录（留空字符串表示与目标目录相同）
     pub download_staging_dir: Option<String>,
     // 合集目录结构配置
@@ -2453,6 +2455,7 @@ impl ConfigTaskQueue {
                 auto_reorganize_pages: task.auto_reorganize_pages,
                 // 文件名严格清洗
                 filename_strict_cleaning: task.filename_strict_cleaning,
+                paused_scan_platforms: task.paused_scan_platforms.clone(),
                 download_staging_dir: task.download_staging_dir.clone(),
                 // 合集目录结构配置
                 collection_use_season_structure: task.collection_use_season_structure,

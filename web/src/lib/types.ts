@@ -588,6 +588,8 @@ export interface ConfigResponse {
 	collection_unified_name?: string;
 	time_format: string;
 	interval: number;
+	// 暂停自动扫描的平台（bilibili/youtube/douyin/tiktok），空数组 = 全部监控中
+	paused_scan_platforms: string[];
 	nfo_time_type: string;
 	nfo_include_genre: boolean;
 	parallel_download_enabled: boolean;
@@ -785,6 +787,7 @@ export interface UpdateConfigRequest {
 	collection_unified_name?: string;
 	time_format?: string;
 	interval?: number;
+	paused_scan_platforms?: string[];
 	nfo_time_type?: string;
 	nfo_include_genre?: boolean;
 	parallel_download_enabled?: boolean;

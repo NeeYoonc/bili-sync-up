@@ -11800,6 +11800,7 @@ pub async fn get_config() -> Result<ApiResponse<crate::api::response::ConfigResp
         auto_reorganize_pages: config.auto_reorganize_pages,
         // 文件名严格清洗
         filename_strict_cleaning: config.filename_strict_cleaning,
+        paused_scan_platforms: config.paused_scan_platforms.clone(),
         download_staging_dir: config
             .download_staging_dir
             .as_ref()
@@ -12660,6 +12661,7 @@ pub async fn update_config(
             auto_reorganize_pages: params.auto_reorganize_pages,
             // 文件名严格清洗
             filename_strict_cleaning: params.filename_strict_cleaning,
+            paused_scan_platforms: params.paused_scan_platforms.clone(),
             download_staging_dir: params.download_staging_dir.clone(),
             // 合集目录结构配置
             collection_use_season_structure: params.collection_use_season_structure,
@@ -12791,6 +12793,7 @@ fn config_update_field_display_name(field: &str) -> String {
         "multi_page_use_season_structure" => Some("多P使用Season目录"),
         "auto_reorganize_pages" => Some("结构变化时自动整理已下载分页"),
         "filename_strict_cleaning" => Some("文件名严格清洗"),
+        "paused_scan_platforms" => Some("暂停监控的平台"),
         "download_staging_dir" => Some("下载暂存目录"),
         "download_staging_previous_dirs" => Some("历史下载暂存目录"),
         "download_staging_auto_dirs" => Some("自动下载暂存目录"),
@@ -12975,6 +12978,22 @@ mod config_update_tests {
 
         let absent: UpdateConfigRequest = serde_json::from_str("{}").expect("空对象应能解析");
         assert_eq!(absent.filename_strict_cleaning, None);
+    }
+
+    #[test]
+    fn update_config_request_parses_paused_scan_platforms() {
+        use crate::api::request::UpdateConfigRequest;
+
+        let paused: UpdateConfigRequest =
+            serde_json::from_str(r#"{"paused_scan_platforms": ["youtube", "douyin"]}"#)
+                .expect("应能解析暂停平台列表");
+        assert_eq!(
+            paused.paused_scan_platforms,
+            Some(vec!["youtube".to_string(), "douyin".to_string()])
+        );
+
+        let absent: UpdateConfigRequest = serde_json::from_str("{}").expect("空对象应能解析");
+        assert_eq!(absent.paused_scan_platforms, None);
     }
 
     #[test]
@@ -13968,6 +13987,14 @@ pub async fn update_config_internal(
             updated_fields.push("filename_strict_cleaning");
         }
     }
+    // 暂停自动监控的平台
+    if let Some(platforms) = params.paused_scan_platforms.as_ref() {
+        let normalized = crate::config::normalize_paused_scan_platforms(platforms);
+        if normalized != config.paused_scan_platforms {
+            config.paused_scan_platforms = normalized;
+            updated_fields.push("paused_scan_platforms");
+        }
+    }
     // 下载暂存目录：留空字符串表示恢复为「与目标目录相同」
     if let Some(staging_dir) = params.download_staging_dir {
         let new_staging_dir = parse_download_staging_dir(&staging_dir).map_err(ApiError::bad_request)?;
@@ -14671,6 +14698,14 @@ pub async fn update_config_internal(
                         .update_config_item(
                             "filename_strict_cleaning",
                             serde_json::to_value(config.filename_strict_cleaning)?,
+                        )
+                        .await
+                }
+                "paused_scan_platforms" => {
+                    manager
+                        .update_config_item(
+                            "paused_scan_platforms",
+                            serde_json::to_value(&config.paused_scan_platforms)?,
                         )
                         .await
                 }

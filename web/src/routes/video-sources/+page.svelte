@@ -493,6 +493,49 @@
 	let submissionScanConfigSaving = false;
 	let showSubmissionScanConfigDialog = false;
 
+	// 平台监控开关：paused_scan_platforms 为空数组表示四个平台都在监控中
+	type PlatformKey = 'bilibili' | 'youtube' | 'douyin' | 'tiktok';
+	const platformScanOptions: { key: PlatformKey; label: string }[] = [
+		{ key: 'bilibili', label: 'B站' },
+		{ key: 'youtube', label: 'YouTube' },
+		{ key: 'douyin', label: '抖音' },
+		{ key: 'tiktok', label: 'TikTok' }
+	];
+	let pausedScanPlatforms: PlatformKey[] = [];
+	let platformScanSaving = false;
+
+	function isPlatformKey(value: string): value is PlatformKey {
+		return platformScanOptions.some((platform) => platform.key === value);
+	}
+
+	function isPlatformPaused(key: PlatformKey): boolean {
+		return pausedScanPlatforms.includes(key);
+	}
+
+	async function togglePlatformScan(key: PlatformKey, enabled: boolean) {
+		if (platformScanSaving) return;
+
+		const previous = pausedScanPlatforms;
+		const next = enabled ? previous.filter((platform) => platform !== key) : [...previous, key];
+		pausedScanPlatforms = next;
+
+		const result = await runRequest(() => api.updateConfig({ paused_scan_platforms: next }), {
+			setLoading: (value) => (platformScanSaving = value),
+			context: '保存平台监控设置失败'
+		});
+		if (!result) {
+			// runRequest 已弹出错误提示，这里只需恢复开关状态
+			pausedScanPlatforms = previous;
+			return;
+		}
+		if (result.data.success) {
+			toast.success(result.data.message || '平台监控设置已保存');
+		} else {
+			pausedScanPlatforms = previous;
+			toast.error('保存失败', { description: result.data.message });
+		}
+	}
+
 	async function loadSubmissionScanConfig() {
 		const response = await runRequest(() => api.getConfig(), {
 			setLoading: (value) => (submissionScanConfigLoading = value),
@@ -501,6 +544,7 @@
 		if (!response) return;
 
 		const cfg = response.data;
+		pausedScanPlatforms = (cfg.paused_scan_platforms ?? []).filter(isPlatformKey);
 		submissionScanBatchSize = String(cfg.submission_scan_batch_size ?? 0);
 		submissionAdaptiveScan = Boolean(cfg.submission_adaptive_scan ?? false);
 		submissionAdaptiveMaxHours = String(cfg.submission_adaptive_max_hours ?? 24);
@@ -1698,6 +1742,50 @@
 			{/if}
 		{/snippet}
 	</SectionHeader>
+
+	<!-- 平台监控：按平台暂停自动扫描；paused_scan_platforms 为空表示全部监控 -->
+	<Card class="mb-6">
+		<CardHeader>
+			<CardTitle class="flex items-center gap-2">
+				<ActivityIcon class="h-5 w-5" />
+				平台监控
+			</CardTitle>
+			<p class="text-muted-foreground text-xs">
+				按平台暂停自动扫描，不影响已添加的视频源和队列中已有的任务。
+			</p>
+		</CardHeader>
+		<CardContent class="space-y-3">
+			<div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+				{#each platformScanOptions as platform (platform.key)}
+					<div class="flex items-center justify-between gap-3 rounded-lg border p-3">
+						<div class="space-y-1">
+							<div class="flex items-center gap-2">
+								<span class="text-sm font-medium">{platform.label}</span>
+								<Badge
+									variant={isPlatformPaused(platform.key) ? 'secondary' : 'outline'}
+									class="text-xs"
+								>
+									{isPlatformPaused(platform.key) ? '已暂停' : '监控中'}
+								</Badge>
+							</div>
+							<div class="text-muted-foreground text-xs">
+								{isPlatformPaused(platform.key) ? '自动扫描已暂停' : '自动扫描进行中'}
+							</div>
+						</div>
+						<Switch
+							checked={!isPlatformPaused(platform.key)}
+							disabled={platformScanSaving}
+							onCheckedChange={(checked: boolean) => togglePlatformScan(platform.key, checked)}
+							aria-label={`${platform.label}自动监控`}
+						/>
+					</div>
+				{/each}
+			</div>
+			<p class="text-muted-foreground text-xs">
+				关闭某平台的监控后，程序不再自动扫描该平台的新内容，也不会自动下载该平台的待处理视频；重新打开后下一轮扫描自动继续。
+			</p>
+		</CardContent>
+	</Card>
 
 	<Tabs.Root bind:value={platformTab}>
 		<Tabs.List class="grid w-full max-w-xl grid-cols-4">

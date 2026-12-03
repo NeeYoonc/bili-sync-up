@@ -348,6 +348,7 @@ impl ConfigManager {
         match self.load_from_database().await {
             Ok(mut config) => {
                 config.sanitize_download_staging_dir();
+                config.sanitize_paused_scan_platforms();
                 debug!("从数据库加载配置成功");
                 ConfigBundle::from_config_lenient(config)
             }
@@ -356,6 +357,7 @@ impl ConfigManager {
                 // 如果数据库加载失败，回退到TOML配置
                 let mut config = self.load_from_toml()?;
                 config.sanitize_download_staging_dir();
+                config.sanitize_paused_scan_platforms();
 
                 // 将TOML配置迁移到数据库
                 if let Err(migrate_err) = self.migrate_to_database(&config).await {

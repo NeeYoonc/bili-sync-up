@@ -314,6 +314,8 @@ pub struct UpdateConfigRequest {
     pub auto_reorganize_pages: Option<bool>,
     // 文件名严格清洗：去掉标题里的 emoji、颜文字等特殊字符
     pub filename_strict_cleaning: Option<bool>,
+    /// 暂停自动监控的平台（bilibili / youtube / douyin / tiktok）
+    pub paused_scan_platforms: Option<Vec<String>>,
     /// 下载暂存目录（留空字符串表示与目标目录相同）
     pub download_staging_dir: Option<String>,
     // 合集目录结构配置
