@@ -274,6 +274,10 @@ pub struct Config {
     /// 用于启动统计与「清理暂存残留」覆盖这些隐藏目录。只由程序维护。
     #[serde(default)]
     pub download_staging_auto_dirs: Vec<PathBuf>,
+    /// 暂停自动监控的平台：取值为 [`SCAN_PLATFORM_KEYS`] 中的 key。
+    /// 暂停后不再自动扫描该平台的新内容，也不再自动下载该平台的待处理视频。
+    #[serde(default)]
+    pub paused_scan_platforms: Vec<String>,
     // 推送通知配置
     #[serde(default)]
     pub notification: NotificationConfig,
@@ -759,6 +763,7 @@ impl Clone for Config {
             download_staging_dir: self.download_staging_dir.clone(),
             download_staging_previous_dirs: self.download_staging_previous_dirs.clone(),
             download_staging_auto_dirs: self.download_staging_auto_dirs.clone(),
+            paused_scan_platforms: self.paused_scan_platforms.clone(),
             notification: self.notification.clone(),
             enable_startup_data_fix: self.enable_startup_data_fix,
             enable_cid_population: self.enable_cid_population,
@@ -818,6 +823,7 @@ impl Default for Config {
             download_staging_dir: None,
             download_staging_previous_dirs: Vec::new(),
             download_staging_auto_dirs: Vec::new(),
+            paused_scan_platforms: Vec::new(),
             notification: NotificationConfig::default(),
             enable_startup_data_fix: false, // 默认关闭，减少不必要的日志
             enable_cid_population: false,   // 默认关闭，减少不必要的日志
@@ -897,6 +903,41 @@ pub fn remember_download_staging_auto_dir(auto_dirs: &mut Vec<PathBuf>, dir: Pat
     }
 }
 
+/// 平台监控开关支持的平台 key：B站。
+pub const SCAN_PLATFORM_BILIBILI: &str = "bilibili";
+/// 平台监控开关支持的平台 key：YouTube。
+pub const SCAN_PLATFORM_YOUTUBE: &str = "youtube";
+/// 平台监控开关支持的平台 key：抖音。
+pub const SCAN_PLATFORM_DOUYIN: &str = "douyin";
+/// 平台监控开关支持的平台 key：TikTok。
+pub const SCAN_PLATFORM_TIKTOK: &str = "tiktok";
+
+/// 平台监控开关支持的平台 key 列表。
+pub const SCAN_PLATFORM_KEYS: [&str; 4] = [
+    SCAN_PLATFORM_BILIBILI,
+    SCAN_PLATFORM_YOUTUBE,
+    SCAN_PLATFORM_DOUYIN,
+    SCAN_PLATFORM_TIKTOK,
+];
+
+/// 规范化「暂停监控的平台」列表：转小写、去掉首尾空白、只保留合法平台、去重（保留首次出现顺序）。
+pub fn normalize_paused_scan_platforms(platforms: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::with_capacity(platforms.len());
+    for platform in platforms {
+        let key = platform.trim().to_ascii_lowercase();
+        if !SCAN_PLATFORM_KEYS.contains(&key.as_str()) || normalized.contains(&key) {
+            continue;
+        }
+        normalized.push(key);
+    }
+    normalized
+}
+
+/// 判断某个平台是否在暂停监控列表中。
+pub fn is_scan_platform_paused(platforms: &[String], platform: &str) -> bool {
+    platforms.iter().any(|paused| paused == platform)
+}
+
 impl Config {
     /// 加载配置时清理非法值：下载暂存目录必须是绝对路径，否则回退为「未配置」。
     ///
@@ -917,6 +958,16 @@ impl Config {
             self.download_staging_dir.as_deref(),
         );
         sanitize_download_staging_auto_dirs(&mut self.download_staging_auto_dirs);
+    }
+
+    /// 加载/更新配置时清理「暂停监控的平台」：只保留合法平台并去重。
+    pub fn sanitize_paused_scan_platforms(&mut self) {
+        self.paused_scan_platforms = normalize_paused_scan_platforms(&self.paused_scan_platforms);
+    }
+
+    /// 指定平台是否暂停了自动监控。
+    pub fn is_scan_platform_paused(&self, platform: &str) -> bool {
+        is_scan_platform_paused(&self.paused_scan_platforms, platform)
     }
 
     #[cfg(not(test))]
@@ -1122,5 +1173,44 @@ mod tests {
     #[test]
     fn filename_strict_cleaning_defaults_to_enabled() {
         assert!(Config::default().filename_strict_cleaning);
+    }
+
+    #[test]
+    fn paused_scan_platforms_defaults_to_empty() {
+        assert!(Config::default().paused_scan_platforms.is_empty());
+    }
+
+    #[test]
+    fn normalize_paused_scan_platforms_drops_unknown_and_duplicates() {
+        let input = vec![
+            " YouTube ".to_string(),
+            "douyin".to_string(),
+            "bogus".to_string(),
+            "youtube".to_string(),
+            "BILIBILI".to_string(),
+        ];
+        assert_eq!(
+            normalize_paused_scan_platforms(&input),
+            vec!["youtube".to_string(), "douyin".to_string(), "bilibili".to_string()]
+        );
+    }
+
+    #[test]
+    fn sanitize_paused_scan_platforms_cleans_config() {
+        let mut config = Config {
+            paused_scan_platforms: vec![" TikTok ".to_string(), "unknown".to_string(), "tiktok".to_string()],
+            ..Default::default()
+        };
+        config.sanitize_paused_scan_platforms();
+        assert_eq!(config.paused_scan_platforms, vec!["tiktok".to_string()]);
+    }
+
+    #[test]
+    fn is_scan_platform_paused_matches_exact_key() {
+        let platforms = vec!["youtube".to_string(), "douyin".to_string()];
+        assert!(is_scan_platform_paused(&platforms, SCAN_PLATFORM_YOUTUBE));
+        assert!(is_scan_platform_paused(&platforms, SCAN_PLATFORM_DOUYIN));
+        assert!(!is_scan_platform_paused(&platforms, SCAN_PLATFORM_BILIBILI));
+        assert!(!is_scan_platform_paused(&platforms, SCAN_PLATFORM_TIKTOK));
     }
 }
