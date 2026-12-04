@@ -504,19 +504,29 @@
 	let pausedScanPlatforms: PlatformKey[] = [];
 	let platformScanSaving = false;
 
+	// 模板里必须直接依赖这个派生状态：Svelte 传统响应式模式无法追踪函数体内读取的数组，
+	// 直接调用 isPlatformPaused() 会导致保存后开关/徽标不刷新（用户表现为「关不掉」）。
+	$: platformScanStates = platformScanOptions.map((platform) => ({
+		...platform,
+		paused: pausedScanPlatforms.includes(platform.key)
+	}));
+
 	function isPlatformKey(value: string): value is PlatformKey {
 		return platformScanOptions.some((platform) => platform.key === value);
-	}
-
-	function isPlatformPaused(key: PlatformKey): boolean {
-		return pausedScanPlatforms.includes(key);
 	}
 
 	async function togglePlatformScan(key: PlatformKey, enabled: boolean) {
 		if (platformScanSaving) return;
 
 		const previous = pausedScanPlatforms;
-		const next = enabled ? previous.filter((platform) => platform !== key) : [...previous, key];
+		const wantPaused = !enabled;
+		if (wantPaused === previous.includes(key)) {
+			// 状态已经一致（例如连续点击/页面状态过期），不用发请求
+			return;
+		}
+		const next = wantPaused
+			? [...previous.filter((platform) => platform !== key), key]
+			: previous.filter((platform) => platform !== key);
 		pausedScanPlatforms = next;
 
 		const result = await runRequest(() => api.updateConfig({ paused_scan_platforms: next }), {
@@ -524,14 +534,17 @@
 			context: '保存平台监控设置失败'
 		});
 		if (!result) {
-			// runRequest 已弹出错误提示，这里只需恢复开关状态
-			pausedScanPlatforms = previous;
+			// 请求失败：以服务端配置为准重新同步，避免本地状态和服务端不一致
+			await loadSubmissionScanConfig();
 			return;
 		}
 		if (result.data.success) {
 			toast.success(result.data.message || '平台监控设置已保存');
-		} else {
-			pausedScanPlatforms = previous;
+			return;
+		}
+		// 后端返回「没有提供有效的配置更新」等成功外的结果：重新拉取服务端状态
+		await loadSubmissionScanConfig();
+		if (result.data.message && result.data.message !== '没有提供有效的配置更新') {
 			toast.error('保存失败', { description: result.data.message });
 		}
 	}
@@ -1756,24 +1769,21 @@
 		</CardHeader>
 		<CardContent class="space-y-3">
 			<div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-				{#each platformScanOptions as platform (platform.key)}
+				{#each platformScanStates as platform (platform.key)}
 					<div class="flex items-center justify-between gap-3 rounded-lg border p-3">
 						<div class="space-y-1">
 							<div class="flex items-center gap-2">
 								<span class="text-sm font-medium">{platform.label}</span>
-								<Badge
-									variant={isPlatformPaused(platform.key) ? 'secondary' : 'outline'}
-									class="text-xs"
-								>
-									{isPlatformPaused(platform.key) ? '已暂停' : '监控中'}
+								<Badge variant={platform.paused ? 'secondary' : 'outline'} class="text-xs">
+									{platform.paused ? '已暂停' : '监控中'}
 								</Badge>
 							</div>
 							<div class="text-muted-foreground text-xs">
-								{isPlatformPaused(platform.key) ? '自动扫描已暂停' : '自动扫描进行中'}
+								{platform.paused ? '自动扫描已暂停' : '自动扫描进行中'}
 							</div>
 						</div>
 						<Switch
-							checked={!isPlatformPaused(platform.key)}
+							checked={!platform.paused}
 							disabled={platformScanSaving}
 							onCheckedChange={(checked: boolean) => togglePlatformScan(platform.key, checked)}
 							aria-label={`${platform.label}自动监控`}
