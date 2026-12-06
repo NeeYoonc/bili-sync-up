@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -206,6 +207,12 @@ pub struct Config {
     /// 漫画（哔哩哔哩漫画）快捷订阅路径模板
     #[serde(default = "default_quick_subscribe_path_template")]
     pub manga_quick_subscribe_path: Cow<'static, str>,
+    /// 「平台 × 订阅类型」快捷订阅路径模板，key 形如 `youtube:channel`。
+    ///
+    /// 上面 6 个固定字段是旧版格式，只为回退兼容而保留：首次加载时若本映射为空，
+    /// 会用非空的旧字段 seed 一次；之后一律以本映射为准（找不到 key 的回退逻辑在前端）。
+    #[serde(default)]
+    pub quick_subscribe_paths: BTreeMap<String, String>,
     /// 可选的 ffmpeg 路径（可填 ffmpeg.exe 文件路径或其所在目录）
     #[serde(default = "default_ffmpeg_path")]
     pub ffmpeg_path: String,
@@ -764,6 +771,7 @@ impl Clone for Config {
             download_staging_previous_dirs: self.download_staging_previous_dirs.clone(),
             download_staging_auto_dirs: self.download_staging_auto_dirs.clone(),
             paused_scan_platforms: self.paused_scan_platforms.clone(),
+            quick_subscribe_paths: self.quick_subscribe_paths.clone(),
             notification: self.notification.clone(),
             enable_startup_data_fix: self.enable_startup_data_fix,
             enable_cid_population: self.enable_cid_population,
@@ -824,6 +832,7 @@ impl Default for Config {
             download_staging_previous_dirs: Vec::new(),
             download_staging_auto_dirs: Vec::new(),
             paused_scan_platforms: Vec::new(),
+            quick_subscribe_paths: BTreeMap::new(),
             notification: NotificationConfig::default(),
             enable_startup_data_fix: false, // 默认关闭，减少不必要的日志
             enable_cid_population: false,   // 默认关闭，减少不必要的日志
@@ -921,6 +930,43 @@ pub const SCAN_PLATFORM_KEYS: [&str; 4] = [
 ];
 
 /// 规范化「暂停监控的平台」列表：转小写、去掉首尾空白、只保留合法平台、去重（保留首次出现顺序）。
+/// 快捷订阅路径模板支持的平台（与前端 `PlatformKey` 对齐）。
+pub const QUICK_SUBSCRIBE_PATH_PLATFORMS: [&str; 4] = ["bilibili", "youtube", "douyin", "tiktok"];
+
+/// 生成 `<platform>:<source_type>` 形式的 key（均已 trim + 小写）。
+#[allow(dead_code, reason = "后端快捷订阅暂由前端做回退，保留精确查找能力给后续后端使用")]
+pub fn quick_subscribe_path_key(platform: &str, source_type: &str) -> String {
+    format!(
+        "{}:{}",
+        platform.trim().to_ascii_lowercase(),
+        source_type.trim().to_ascii_lowercase()
+    )
+}
+
+/// 归一化「平台 × 订阅类型」路径模板：平台小写且必须是已知平台，类型小写非空，模板 trim 非空。
+pub fn normalize_quick_subscribe_paths(paths: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut normalized = BTreeMap::new();
+    for (raw_key, raw_value) in paths {
+        let Some((platform, source_type)) = raw_key.split_once(':') else {
+            continue;
+        };
+        let platform = platform.trim().to_ascii_lowercase();
+        if !QUICK_SUBSCRIBE_PATH_PLATFORMS.contains(&platform.as_str()) {
+            continue;
+        }
+        let source_type = source_type.trim().to_ascii_lowercase();
+        if source_type.is_empty() {
+            continue;
+        }
+        let template = raw_value.trim();
+        if template.is_empty() {
+            continue;
+        }
+        normalized.insert(format!("{platform}:{source_type}"), template.to_string());
+    }
+    normalized
+}
+
 pub fn normalize_paused_scan_platforms(platforms: &[String]) -> Vec<String> {
     let mut normalized: Vec<String> = Vec::with_capacity(platforms.len());
     for platform in platforms {
@@ -968,6 +1014,44 @@ impl Config {
     /// 指定平台是否暂停了自动监控。
     pub fn is_scan_platform_paused(&self, platform: &str) -> bool {
         is_scan_platform_paused(&self.paused_scan_platforms, platform)
+    }
+
+    /// 清理「平台 × 订阅类型」路径模板：key 归一化（平台小写、类型小写），丢弃空值/未知平台。
+    pub fn sanitize_quick_subscribe_paths(&mut self) {
+        self.quick_subscribe_paths = normalize_quick_subscribe_paths(&self.quick_subscribe_paths);
+    }
+
+    /// 首次加载时用旧版 6 个固定模板 seed 映射（旧字段非空才搬），保证升级无感。
+    pub fn seed_quick_subscribe_paths_from_legacy(&mut self) {
+        if !self.quick_subscribe_paths.is_empty() {
+            return;
+        }
+        let legacy: [(&str, String); 6] = [
+            ("favorite", self.favorite_quick_subscribe_path.to_string()),
+            ("collection", self.collection_quick_subscribe_path.to_string()),
+            ("submission", self.submission_quick_subscribe_path.to_string()),
+            ("bangumi", self.bangumi_quick_subscribe_path.to_string()),
+            ("pugv", self.pugv_quick_subscribe_path.to_string()),
+            ("manga", self.manga_quick_subscribe_path.to_string()),
+        ];
+        for (source_type, template) in legacy {
+            let template = template.trim();
+            if template.is_empty() {
+                continue;
+            }
+            self.quick_subscribe_paths
+                .insert(format!("bilibili:{source_type}"), template.to_string());
+        }
+    }
+
+    /// 按「平台 + 订阅类型」查路径模板（精确匹配，不做事后回退）。
+    #[allow(
+        dead_code,
+        reason = "前端已按平台×类型取模板，后端保留同一份查找语义供测试与后续使用"
+    )]
+    pub fn quick_subscribe_path(&self, platform: &str, source_type: &str) -> Option<&str> {
+        let key = quick_subscribe_path_key(platform, source_type);
+        self.quick_subscribe_paths.get(&key).map(String::as_str)
     }
 
     #[cfg(not(test))]
@@ -1203,6 +1287,69 @@ mod tests {
         };
         config.sanitize_paused_scan_platforms();
         assert_eq!(config.paused_scan_platforms, vec!["tiktok".to_string()]);
+    }
+
+    #[test]
+    fn normalize_quick_subscribe_paths_normalizes_and_drops_invalid_entries() {
+        let input = BTreeMap::from([
+            (" YouTube : Channel ".to_string(), "  YouTube/{{name}}  ".to_string()),
+            ("douyin:story".to_string(), "抖音/{{name}}".to_string()),
+            ("bogus:channel".to_string(), "X".to_string()),
+            ("youtube:".to_string(), "X".to_string()),
+            ("tiktok:user".to_string(), "   ".to_string()),
+        ]);
+        let normalized = normalize_quick_subscribe_paths(&input);
+        assert_eq!(
+            normalized,
+            BTreeMap::from([
+                ("youtube:channel".to_string(), "YouTube/{{name}}".to_string()),
+                ("douyin:story".to_string(), "抖音/{{name}}".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn seed_quick_subscribe_paths_moves_non_empty_legacy_fields() {
+        let mut config = Config {
+            favorite_quick_subscribe_path: Cow::Borrowed("收藏/{{name}}"),
+            submission_quick_subscribe_path: Cow::Borrowed("  "),
+            manga_quick_subscribe_path: Cow::Borrowed("漫画/{{name}}"),
+            ..Default::default()
+        };
+        config.seed_quick_subscribe_paths_from_legacy();
+        assert_eq!(
+            config.quick_subscribe_paths,
+            BTreeMap::from([
+                ("bilibili:favorite".to_string(), "收藏/{{name}}".to_string()),
+                ("bilibili:manga".to_string(), "漫画/{{name}}".to_string()),
+            ])
+        );
+
+        // 已经有映射时不再 seed，避免覆盖用户后来改过的模板。
+        let mut existing = Config {
+            favorite_quick_subscribe_path: Cow::Borrowed("旧/{{name}}"),
+            quick_subscribe_paths: BTreeMap::from([("youtube:channel".to_string(), "YT".to_string())]),
+            ..Default::default()
+        };
+        existing.seed_quick_subscribe_paths_from_legacy();
+        assert_eq!(
+            existing.quick_subscribe_paths,
+            BTreeMap::from([("youtube:channel".to_string(), "YT".to_string())])
+        );
+    }
+
+    #[test]
+    fn quick_subscribe_path_lookup_is_exact_match() {
+        let config = Config {
+            quick_subscribe_paths: BTreeMap::from([("youtube:channel".to_string(), "YouTube/{{name}}".to_string())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.quick_subscribe_path("YouTube", " Channel "),
+            Some("YouTube/{{name}}")
+        );
+        assert_eq!(config.quick_subscribe_path("youtube", "playlist"), None);
+        assert_eq!(config.quick_subscribe_path("douyin", "story"), None);
     }
 
     #[test]

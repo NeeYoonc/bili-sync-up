@@ -11801,6 +11801,7 @@ pub async fn get_config() -> Result<ApiResponse<crate::api::response::ConfigResp
         // 文件名严格清洗
         filename_strict_cleaning: config.filename_strict_cleaning,
         paused_scan_platforms: config.paused_scan_platforms.clone(),
+        quick_subscribe_paths: config.quick_subscribe_paths.clone(),
         download_staging_dir: config
             .download_staging_dir
             .as_ref()
@@ -12662,6 +12663,7 @@ pub async fn update_config(
             // 文件名严格清洗
             filename_strict_cleaning: params.filename_strict_cleaning,
             paused_scan_platforms: params.paused_scan_platforms.clone(),
+            quick_subscribe_paths: params.quick_subscribe_paths.clone(),
             download_staging_dir: params.download_staging_dir.clone(),
             // 合集目录结构配置
             collection_use_season_structure: params.collection_use_season_structure,
@@ -12794,6 +12796,7 @@ fn config_update_field_display_name(field: &str) -> String {
         "auto_reorganize_pages" => Some("结构变化时自动整理已下载分页"),
         "filename_strict_cleaning" => Some("文件名严格清洗"),
         "paused_scan_platforms" => Some("暂停监控的平台"),
+        "quick_subscribe_paths" => Some("快捷订阅路径模板"),
         "download_staging_dir" => Some("下载暂存目录"),
         "download_staging_previous_dirs" => Some("历史下载暂存目录"),
         "download_staging_auto_dirs" => Some("自动下载暂存目录"),
@@ -12978,6 +12981,29 @@ mod config_update_tests {
 
         let absent: UpdateConfigRequest = serde_json::from_str("{}").expect("空对象应能解析");
         assert_eq!(absent.filename_strict_cleaning, None);
+    }
+
+    /// PUT 语义：字段缺省 = 不改；显式空 map = 清空（不能回退成旧字段 seed 的值）。
+    #[test]
+    fn update_config_request_quick_subscribe_paths_distinguishes_absent_and_empty() {
+        use crate::api::request::UpdateConfigRequest;
+
+        let absent: UpdateConfigRequest = serde_json::from_str("{}").expect("空对象应能解析");
+        assert!(absent.quick_subscribe_paths.is_none());
+
+        let cleared: UpdateConfigRequest =
+            serde_json::from_str(r#"{"quick_subscribe_paths": {}}"#).expect("空 map 应能解析");
+        let cleared = cleared.quick_subscribe_paths.expect("显式空 map 应是 Some");
+        assert!(cleared.is_empty());
+
+        let written: UpdateConfigRequest =
+            serde_json::from_str(r#"{"quick_subscribe_paths": {"youtube:channel": "YouTube/{{name}}"}}"#)
+                .expect("模板映射应能解析");
+        let written = written.quick_subscribe_paths.expect("应解析出映射");
+        assert_eq!(
+            written.get("youtube:channel").map(String::as_str),
+            Some("YouTube/{{name}}")
+        );
     }
 
     #[test]
@@ -13994,6 +14020,45 @@ pub async fn update_config_internal(
             updated_fields.push("paused_scan_platforms");
         }
     }
+    // 「平台 × 订阅类型」快捷订阅路径模板（缺省=不改；显式空 map=清空）
+    if let Some(paths) = params.quick_subscribe_paths.as_ref() {
+        let normalized = crate::config::normalize_quick_subscribe_paths(paths);
+        if normalized != config.quick_subscribe_paths {
+            config.quick_subscribe_paths = normalized;
+            updated_fields.push("quick_subscribe_paths");
+        }
+        // 旧版 6 个固定字段始终镜像映射里的 bilibili 值（缺失写空串）：这样用户清空映射后
+        // 重新加载不会被 legacy seed 填回来，老前端读旧字段也能拿到同样的值。
+        let current = config.quick_subscribe_paths.clone();
+        let mirrored = |source_type: &str| -> String {
+            current
+                .get(&format!("bilibili:{source_type}"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let replacements = [
+            ("favorite", "favorite_quick_subscribe_path", mirrored("favorite")),
+            ("collection", "collection_quick_subscribe_path", mirrored("collection")),
+            ("submission", "submission_quick_subscribe_path", mirrored("submission")),
+            ("bangumi", "bangumi_quick_subscribe_path", mirrored("bangumi")),
+            ("pugv", "pugv_quick_subscribe_path", mirrored("pugv")),
+            ("manga", "manga_quick_subscribe_path", mirrored("manga")),
+        ];
+        for (source_type, field_name, value) in replacements {
+            let slot = match source_type {
+                "favorite" => &mut config.favorite_quick_subscribe_path,
+                "collection" => &mut config.collection_quick_subscribe_path,
+                "submission" => &mut config.submission_quick_subscribe_path,
+                "bangumi" => &mut config.bangumi_quick_subscribe_path,
+                "pugv" => &mut config.pugv_quick_subscribe_path,
+                _ => &mut config.manga_quick_subscribe_path,
+            };
+            if slot.as_ref() != value.as_str() {
+                *slot = Cow::Owned(value);
+                updated_fields.push(field_name);
+            }
+        }
+    }
     // 下载暂存目录：留空字符串表示恢复为「与目标目录相同」
     if let Some(staging_dir) = params.download_staging_dir {
         let new_staging_dir = parse_download_staging_dir(&staging_dir).map_err(ApiError::bad_request)?;
@@ -14705,6 +14770,14 @@ pub async fn update_config_internal(
                         .update_config_item(
                             "paused_scan_platforms",
                             serde_json::to_value(&config.paused_scan_platforms)?,
+                        )
+                        .await
+                }
+                "quick_subscribe_paths" => {
+                    manager
+                        .update_config_item(
+                            "quick_subscribe_paths",
+                            serde_json::to_value(&config.quick_subscribe_paths)?,
                         )
                         .await
                 }

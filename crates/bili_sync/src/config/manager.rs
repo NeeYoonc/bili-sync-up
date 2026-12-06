@@ -349,6 +349,16 @@ impl ConfigManager {
             Ok(mut config) => {
                 config.sanitize_download_staging_dir();
                 config.sanitize_paused_scan_platforms();
+                // 旧版只有 6 个固定模板字段：映射为空且数据库里还没有这个 key 时 seed 一次。
+                // 用户显式清空后数据库里会有 `quick_subscribe_paths = {}`，不能再次 seed。
+                if config.quick_subscribe_paths.is_empty() {
+                    match self.quick_subscribe_paths_initialized().await {
+                        Ok(true) => {}
+                        Ok(false) => config.seed_quick_subscribe_paths_from_legacy(),
+                        Err(error) => warn!("检查快捷订阅路径模板是否已初始化失败: {error}"),
+                    }
+                }
+                config.sanitize_quick_subscribe_paths();
                 debug!("从数据库加载配置成功");
                 ConfigBundle::from_config_lenient(config)
             }
@@ -358,6 +368,8 @@ impl ConfigManager {
                 let mut config = self.load_from_toml()?;
                 config.sanitize_download_staging_dir();
                 config.sanitize_paused_scan_platforms();
+                config.seed_quick_subscribe_paths_from_legacy();
+                config.sanitize_quick_subscribe_paths();
 
                 // 将TOML配置迁移到数据库
                 if let Err(migrate_err) = self.migrate_to_database(&config).await {
@@ -367,6 +379,15 @@ impl ConfigManager {
                 ConfigBundle::from_config(config)
             }
         }
+    }
+
+    /// 数据库里是否已经写过 `quick_subscribe_paths`（用于区分「从未迁移」和「用户显式清空」）。
+    async fn quick_subscribe_paths_initialized(&self) -> Result<bool> {
+        Ok(ConfigItem::find()
+            .filter(config_item::Column::KeyName.eq("quick_subscribe_paths"))
+            .one(&self.db)
+            .await?
+            .is_some())
     }
 
     /// 从数据库加载配置
