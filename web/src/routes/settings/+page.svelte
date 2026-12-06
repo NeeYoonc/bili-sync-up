@@ -37,7 +37,8 @@
 		DatabaseIcon,
 		EyeIcon,
 		YoutubeIcon,
-		Music2Icon
+		Music2Icon,
+		FolderTreeIcon
 	} from 'lucide-svelte';
 	import { onMount } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -168,6 +169,12 @@
 			icon: DatabaseIcon
 		},
 		{
+			id: 'quick_paths',
+			title: '快捷订阅路径模板',
+			description: '按平台和订阅类型配置添加源时的默认保存路径',
+			icon: FolderTreeIcon
+		},
+		{
 			id: 'system',
 			title: '系统设置',
 			description: '扫描间隔等其他设置',
@@ -194,6 +201,8 @@
 		interface: '调整主题模式和前端界面显示偏好。',
 		notification: '配置扫描完成后的推送渠道、测试发送和通知内容。',
 		ai_rename: '配置 AI 自动重命名的启用范围、提示词和相关行为。',
+		quick_paths:
+			'按平台（B站 / YouTube / 抖音 / TikTok）和订阅类型分别配置添加源时默认带出的保存路径；只影响新添加的源。',
 		system: '调整扫描间隔、监听端口、路径模板和基础系统行为。',
 		database:
 			'查看数据库文件信息与各表数据量；可清理图片代理缓存、AI 对话历史、任务队列历史与孤立记录，执行 VACUUM 压缩或备份数据库。'
@@ -364,6 +373,9 @@
 
 	// 平台 × 订阅类型模板草稿（key 形如 youtube:channel）
 	let quickSubscribePathsDraft: Record<string, string> = {};
+	// 快捷订阅路径模板抽屉的当前平台标签页与保存状态
+	let quickPathTab = 'bilibili';
+	let quickPathsSaving = false;
 
 	// 保存时统一 trim/丢空值；B 站旧 6 字段也从这里取值，保证新旧字段一致
 	$: quickSubscribePayload = normalizeQuickSubscribePaths(quickSubscribePathsDraft);
@@ -1619,6 +1631,33 @@
 				toast.success('保存成功', { description: response.data.message });
 			}
 			openSheet = null; // 关闭抽屉
+		} else {
+			toast.error('保存失败', { description: response.data.message });
+		}
+	}
+
+	// 只保存快捷订阅路径模板相关字段，避免把其它抽屉未保存的编辑一并提交
+	async function saveQuickSubscribePaths() {
+		const params: UpdateConfigRequest = {
+			favorite_quick_subscribe_path: quickSubscribePayload['bilibili:favorite'] ?? '',
+			collection_quick_subscribe_path: quickSubscribePayload['bilibili:collection'] ?? '',
+			submission_quick_subscribe_path: quickSubscribePayload['bilibili:submission'] ?? '',
+			bangumi_quick_subscribe_path: quickSubscribePayload['bilibili:bangumi'] ?? '',
+			pugv_quick_subscribe_path: quickSubscribePayload['bilibili:pugv'] ?? '',
+			manga_quick_subscribe_path: quickSubscribePayload['bilibili:manga'] ?? '',
+			quick_subscribe_paths: quickSubscribePayload
+		};
+
+		const response = await runRequest(() => api.updateConfig(params), {
+			setLoading: (value) => (quickPathsSaving = value),
+			context: '保存快捷订阅路径失败'
+		});
+		if (!response) return;
+
+		if (response.data.success) {
+			toast.success('保存成功', { description: response.data.message });
+			await loadConfig();
+			openSheet = null;
 		} else {
 			toast.error('保存失败', { description: response.data.message });
 		}
@@ -4515,56 +4554,6 @@
 					<p class="text-muted-foreground text-sm">UP主头像和person.nfo文件的保存目录路径</p>
 				</div>
 
-				<div class="space-y-4">
-					<div class="space-y-1">
-						<h4 class="text-sm font-medium">快捷订阅路径模板</h4>
-						<p class="text-muted-foreground text-sm">
-							添加源时按「平台 + 订阅类型」带出保存路径，留空则不自动带入。支持使用 <code
-								>{'{{name}}'}</code
-							>
-							代表源名称。
-						</p>
-					</div>
-
-					<div class="space-y-3">
-						{#each quickSubscribeRows as group (group.platform)}
-							<div class="overflow-hidden rounded-lg border">
-								<div class="bg-muted/50 flex items-center justify-between border-b px-3 py-2">
-									<span class="text-sm font-medium">{group.label}</span>
-									<span class="text-muted-foreground text-xs">
-										{group.rows.length} 种订阅类型
-									</span>
-								</div>
-								<div class="divide-y">
-									{#each group.rows as row (row.key)}
-										<div
-											class="grid grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-[10rem_1fr]"
-										>
-											<Label for={`quick-path-${row.key.replace(':', '-')}`} class="text-sm">
-												{row.label}
-											</Label>
-											<Input
-												id={`quick-path-${row.key.replace(':', '-')}`}
-												type="text"
-												value={row.value}
-												placeholder={'/Downloads/{{name}}'}
-												oninput={(event) =>
-													updateQuickSubscribePath(
-														row.key,
-														(event.currentTarget as HTMLInputElement).value
-													)}
-											/>
-										</div>
-									{/each}
-								</div>
-							</div>
-						{/each}
-						<p class="text-muted-foreground text-sm">
-							按平台和订阅类型分别配置；只影响新添加的源，已有源继续使用添加时确定的路径。
-						</p>
-					</div>
-				</div>
-
 				<div class="space-y-2">
 					<Label for="ffmpeg-path">ffmpeg 路径（Windows 可选）</Label>
 					<Input
@@ -4609,6 +4598,95 @@
 			</Button>
 		</SheetFooter>
 	</form>
+</ResponsiveSheet>
+
+<!-- 快捷订阅路径模板抽屉 -->
+<ResponsiveSheet
+	open={openSheet === 'quick_paths'}
+	onOpenChange={(open) => {
+		if (!open) {
+			openSheet = null;
+			// 关闭时以服务端配置为准重同步草稿，避免下次打开看到未保存的旧输入
+			if (config) quickSubscribePathsDraft = buildQuickSubscribePathsDraft(config);
+		}
+	}}
+	title="快捷订阅路径模板"
+	description="按平台和订阅类型配置添加源时的默认保存路径"
+	titleTooltip={getSettingTooltip('quick_paths')}
+	{isMobile}
+>
+	<div class="flex flex-col {isMobile ? 'h-[calc(90vh-8rem)]' : 'h-[calc(100vh-12rem)]'}">
+		<div class="min-h-0 flex-1 space-y-6 overflow-y-auto {isMobile ? 'px-4 py-4' : 'px-6 py-6'}">
+			<p class="text-muted-foreground text-sm">
+				添加源时按「平台 + 订阅类型」带出保存路径，留空则不自动带入。支持使用 <code
+					>{'{{name}}'}</code
+				>
+				代表源名称。
+			</p>
+
+			<Tabs.Root bind:value={quickPathTab}>
+				<Tabs.List class="grid w-full grid-cols-4">
+					{#each PLATFORM_PATH_TEMPLATES as platform (platform.platform)}
+						<Tabs.Trigger value={platform.platform}>{platform.label}</Tabs.Trigger>
+					{/each}
+				</Tabs.List>
+
+				{#each quickSubscribeRows as group (group.platform)}
+					<Tabs.Content value={group.platform} class="mt-4">
+						<div class="overflow-hidden rounded-lg border">
+							<div
+								class="bg-muted/50 text-muted-foreground grid grid-cols-1 gap-2 border-b px-3 py-2 text-xs font-medium md:grid-cols-[10rem_1fr_10rem]"
+							>
+								<span>订阅类型</span>
+								<span>路径模板</span>
+								<span class="hidden md:block">说明</span>
+							</div>
+							<div class="divide-y">
+								{#each group.rows as row (row.key)}
+									<div
+										class="grid grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-[10rem_1fr_10rem]"
+									>
+										<Label for={`quick-path-${row.key.replace(':', '-')}`} class="text-sm">
+											{row.label}
+										</Label>
+										<Input
+											id={`quick-path-${row.key.replace(':', '-')}`}
+											type="text"
+											value={row.value}
+											placeholder={'/Downloads/{{name}}'}
+											oninput={(event) =>
+												updateQuickSubscribePath(
+													row.key,
+													(event.currentTarget as HTMLInputElement).value
+												)}
+										/>
+										<span class="text-muted-foreground hidden text-xs md:block">
+											<code>{'{{name}}'}</code> 代表源名称
+										</span>
+									</div>
+								{/each}
+							</div>
+						</div>
+					</Tabs.Content>
+				{/each}
+			</Tabs.Root>
+
+			<p class="text-muted-foreground text-sm">
+				按平台和订阅类型分别配置；只影响新添加的源，已有源继续使用添加时确定的路径。
+			</p>
+		</div>
+		<SheetFooter class={isMobile ? 'pb-safe border-t px-4 pt-3' : 'pb-safe border-t px-6 pt-4'}>
+			<Button
+				id="save-quick-paths"
+				type="button"
+				onclick={saveQuickSubscribePaths}
+				disabled={quickPathsSaving}
+				class="w-full"
+			>
+				{quickPathsSaving ? '保存中...' : '保存路径模板'}
+			</Button>
+		</SheetFooter>
+	</div>
 </ResponsiveSheet>
 
 <!-- 推送通知设置抽屉片段 -->
