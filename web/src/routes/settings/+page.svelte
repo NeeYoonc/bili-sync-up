@@ -43,6 +43,10 @@
 	import { toast } from 'svelte-sonner';
 	import { theme, setTheme } from '$lib/stores/theme';
 	import { runRequest } from '$lib/utils/request.js';
+	import {
+		PLATFORM_PATH_TEMPLATES,
+		legacyQuickSubscribePathsFromConfig
+	} from '$lib/quick-subscribe-paths';
 	import { IsMobile, IsTablet } from '$lib/hooks/is-mobile.svelte.js';
 	// import type { Theme } from '$lib/stores/theme'; // 未使用，已注释
 	import ThemeToggle from '$lib/components/theme-toggle.svelte';
@@ -357,12 +361,54 @@
 	let cdnSorting = false;
 	let scanDeletedVideos = false;
 	let upperPath = ''; // UP主头像保存路径
-	let favoriteQuickSubscribePath = ''; // 添加源页：收藏夹快捷订阅路径模板
-	let collectionQuickSubscribePath = ''; // 添加源页：合集快捷订阅路径模板
-	let submissionQuickSubscribePath = ''; // 添加源页：UP主投稿快捷订阅路径模板
-	let bangumiQuickSubscribePath = ''; // 添加源页：番剧快捷订阅路径模板
-	let pugvQuickSubscribePath = ''; // 添加源页：课程快捷订阅路径模板
-	let mangaQuickSubscribePath = ''; // 添加源页：漫画快捷订阅路径模板
+
+	// 平台 × 订阅类型模板草稿（key 形如 youtube:channel）
+	let quickSubscribePathsDraft: Record<string, string> = {};
+
+	// 保存时统一 trim/丢空值；B 站旧 6 字段也从这里取值，保证新旧字段一致
+	$: quickSubscribePayload = normalizeQuickSubscribePaths(quickSubscribePathsDraft);
+
+	$: quickSubscribeRows = PLATFORM_PATH_TEMPLATES.map((group) => ({
+		platform: group.platform,
+		label: group.label,
+		rows: group.types.map((entry) => {
+			const key = `${group.platform}:${entry.type}`;
+			return {
+				key,
+				label: entry.label,
+				value: quickSubscribePathsDraft[key] ?? ''
+			};
+		})
+	}));
+
+	function buildQuickSubscribePathsDraft(config: ConfigResponse): Record<string, string> {
+		const draft: Record<string, string> = { ...(config.quick_subscribe_paths ?? {}) };
+		const legacy = legacyQuickSubscribePathsFromConfig(config);
+		for (const group of PLATFORM_PATH_TEMPLATES) {
+			if (group.platform !== 'bilibili') continue;
+			for (const entry of group.types) {
+				const key = `${group.platform}:${entry.type}`;
+				if (draft[key]) continue;
+				const legacyValue = legacy[entry.category];
+				if (legacyValue) draft[key] = legacyValue;
+			}
+		}
+		return draft;
+	}
+
+	function updateQuickSubscribePath(key: string, value: string) {
+		quickSubscribePathsDraft = { ...quickSubscribePathsDraft, [key]: value };
+	}
+
+	function normalizeQuickSubscribePaths(draft: Record<string, string>): Record<string, string> {
+		const normalized: Record<string, string> = {};
+		for (const [key, value] of Object.entries(draft)) {
+			const trimmed = value.trim();
+			if (trimmed) normalized[key] = trimmed;
+		}
+		return normalized;
+	}
+
 	let ffmpegPath = ''; // ffmpeg可执行路径（文件或目录）
 
 	// B站凭证设置
@@ -816,12 +862,7 @@
 		cdnSorting = config.cdn_sorting || false;
 		scanDeletedVideos = config.scan_deleted_videos || false;
 		upperPath = config.upper_path || '';
-		favoriteQuickSubscribePath = config.favorite_quick_subscribe_path || '';
-		collectionQuickSubscribePath = config.collection_quick_subscribe_path || '';
-		submissionQuickSubscribePath = config.submission_quick_subscribe_path || '';
-		bangumiQuickSubscribePath = config.bangumi_quick_subscribe_path || '';
-		pugvQuickSubscribePath = config.pugv_quick_subscribe_path || '';
-		mangaQuickSubscribePath = config.manga_quick_subscribe_path || '';
+		quickSubscribePathsDraft = buildQuickSubscribePathsDraft(config);
 		ffmpegPath = config.ffmpeg_path || '';
 
 		// B站凭证设置
@@ -1436,12 +1477,14 @@
 			cdn_sorting: cdnSorting,
 			scan_deleted_videos: scanDeletedVideos,
 			upper_path: upperPath,
-			favorite_quick_subscribe_path: favoriteQuickSubscribePath,
-			collection_quick_subscribe_path: collectionQuickSubscribePath,
-			submission_quick_subscribe_path: submissionQuickSubscribePath,
-			bangumi_quick_subscribe_path: bangumiQuickSubscribePath,
-			pugv_quick_subscribe_path: pugvQuickSubscribePath,
-			manga_quick_subscribe_path: mangaQuickSubscribePath,
+			// 兼容旧后端：6 个旧字段继续提交，并与平台表里的 B 站行保持同步
+			favorite_quick_subscribe_path: quickSubscribePayload['bilibili:favorite'] ?? '',
+			collection_quick_subscribe_path: quickSubscribePayload['bilibili:collection'] ?? '',
+			submission_quick_subscribe_path: quickSubscribePayload['bilibili:submission'] ?? '',
+			bangumi_quick_subscribe_path: quickSubscribePayload['bilibili:bangumi'] ?? '',
+			pugv_quick_subscribe_path: quickSubscribePayload['bilibili:pugv'] ?? '',
+			manga_quick_subscribe_path: quickSubscribePayload['bilibili:manga'] ?? '',
+			quick_subscribe_paths: quickSubscribePayload,
 			ffmpeg_path: ffmpegPath,
 			// UP主投稿风控配置
 			large_submission_threshold: normalizeNumberInput(
@@ -4476,70 +4519,49 @@
 					<div class="space-y-1">
 						<h4 class="text-sm font-medium">快捷订阅路径模板</h4>
 						<p class="text-muted-foreground text-sm">
-							添加收藏夹、合集、UP主投稿、番剧、课程、漫画源时可直接带出保存路径。支持使用 <code
+							添加源时按「平台 + 订阅类型」带出保存路径，留空则不自动带入。支持使用 <code
 								>{'{{name}}'}</code
 							>
 							代表源名称。
 						</p>
 					</div>
 
-					<div class="grid grid-cols-1 items-start gap-4 md:grid-cols-2">
-						<div class="space-y-2">
-							<Label for="favorite-quick-subscribe-path">收藏夹快捷订阅路径模板</Label>
-							<Input
-								id="favorite-quick-subscribe-path"
-								type="text"
-								bind:value={favoriteQuickSubscribePath}
-								placeholder={'/Downloads/收藏夹/{{name}}'}
-							/>
-						</div>
-
-						<div class="space-y-2">
-							<Label for="collection-quick-subscribe-path">合集快捷订阅路径模板</Label>
-							<Input
-								id="collection-quick-subscribe-path"
-								type="text"
-								bind:value={collectionQuickSubscribePath}
-								placeholder={'/Downloads/合集/{{name}}'}
-							/>
-						</div>
-
-						<div class="space-y-2">
-							<Label for="submission-quick-subscribe-path">UP主投稿快捷订阅路径模板</Label>
-							<Input
-								id="submission-quick-subscribe-path"
-								type="text"
-								bind:value={submissionQuickSubscribePath}
-								placeholder={'/Downloads/UP投稿/{{name}}'}
-							/>
-						</div>
-						<div class="space-y-2">
-							<Label for="bangumi-quick-subscribe-path">番剧快捷订阅路径模板</Label>
-							<Input
-								id="bangumi-quick-subscribe-path"
-								type="text"
-								bind:value={bangumiQuickSubscribePath}
-								placeholder={'/Downloads/番剧/{{name}}'}
-							/>
-						</div>
-						<div class="space-y-2">
-							<Label for="pugv-quick-subscribe-path">课程快捷订阅路径模板</Label>
-							<Input
-								id="pugv-quick-subscribe-path"
-								type="text"
-								bind:value={pugvQuickSubscribePath}
-								placeholder={'/Downloads/课程/{{name}}'}
-							/>
-						</div>
-						<div class="space-y-2">
-							<Label for="manga-quick-subscribe-path">漫画快捷订阅路径模板</Label>
-							<Input
-								id="manga-quick-subscribe-path"
-								type="text"
-								bind:value={mangaQuickSubscribePath}
-								placeholder="/Downloads/漫画"
-							/>
-						</div>
+					<div class="space-y-3">
+						{#each quickSubscribeRows as group (group.platform)}
+							<div class="overflow-hidden rounded-lg border">
+								<div class="bg-muted/50 flex items-center justify-between border-b px-3 py-2">
+									<span class="text-sm font-medium">{group.label}</span>
+									<span class="text-muted-foreground text-xs">
+										{group.rows.length} 种订阅类型
+									</span>
+								</div>
+								<div class="divide-y">
+									{#each group.rows as row (row.key)}
+										<div
+											class="grid grid-cols-1 items-center gap-2 px-3 py-2 md:grid-cols-[10rem_1fr]"
+										>
+											<Label for={`quick-path-${row.key.replace(':', '-')}`} class="text-sm">
+												{row.label}
+											</Label>
+											<Input
+												id={`quick-path-${row.key.replace(':', '-')}`}
+												type="text"
+												value={row.value}
+												placeholder={'/Downloads/{{name}}'}
+												oninput={(event) =>
+													updateQuickSubscribePath(
+														row.key,
+														(event.currentTarget as HTMLInputElement).value
+													)}
+											/>
+										</div>
+									{/each}
+								</div>
+							</div>
+						{/each}
+						<p class="text-muted-foreground text-sm">
+							按平台和订阅类型分别配置；只影响新添加的源，已有源继续使用添加时确定的路径。
+						</p>
 					</div>
 				</div>
 
