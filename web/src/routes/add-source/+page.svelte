@@ -59,6 +59,11 @@
 	import { flip } from 'svelte/animate';
 	import { fade, fly } from 'svelte/transition';
 	import { runRequest } from '$lib/utils/request.js';
+	import {
+		DEFAULT_QUICK_SUBSCRIBE_TEMPLATE,
+		resolveQuickSubscribePath,
+		type QuickSubscribeTarget
+	} from '$lib/quick-subscribe-paths';
 	import { IsMobile, IsTablet } from '$lib/hooks/is-mobile.svelte.js';
 	import { formatTimestamp } from '$lib/utils/timezone';
 	import { formatSubmissionDateLabel, formatSubmissionMetricLabel } from '$lib/utils/submission';
@@ -123,6 +128,8 @@
 	let pugvQuickSubscribePathTemplate = '';
 	let mangaQuickSubscribePathTemplate = '';
 	let bangumiQuickSubscribePathTemplate = '';
+	// 平台 × 订阅类型模板（来自 getConfig().quick_subscribe_paths，旧后端缺失时为空对象）
+	let quickSubscribePaths: Record<string, string> = {};
 	let lastAutoAppliedPath = '';
 	let cover = '';
 	let collectionType = 'season';
@@ -614,62 +621,59 @@
 		);
 	}
 
-	function getYouTubeQuickSubscriptionType(type: YouTubeSourceType): VideoCategory {
-		switch (type) {
-			case 'playlist':
-			case 'douyin_collection':
-			case 'douyin_theater':
-			case 'douyin_series':
-			case 'douyin_mix':
-				return 'collection';
-			case 'liked':
-			case 'watch_later':
-			case 'douyin_liked':
-			case 'douyin_watch_later':
-				return 'favorite';
-			case 'subscriptions':
-			case 'channel':
-			case 'douyin':
-			default:
-				return 'submission';
-		}
+	function getYouTubeQuickSubscriptionType(type: YouTubeSourceType): QuickSubscribeTarget {
+		const platform = sourcePlatform;
+		const category: VideoCategory =
+			type === 'playlist' ||
+			type === 'douyin_collection' ||
+			type === 'douyin_theater' ||
+			type === 'douyin_series' ||
+			type === 'douyin_mix' ||
+			type === 'tiktok_collection'
+				? 'collection'
+				: type === 'liked' ||
+					  type === 'watch_later' ||
+					  type === 'douyin_liked' ||
+					  type === 'douyin_watch_later' ||
+					  type === 'tiktok_favorite'
+					? 'favorite'
+					: 'submission';
+		return { platform, sourceType: type, category };
 	}
 
-	function getQuickSubscriptionTemplate(type: VideoCategory): string {
-		switch (type) {
-			case 'favorite':
-				return favoriteQuickSubscribePathTemplate;
-			case 'collection':
-				return collectionQuickSubscribePathTemplate;
-			case 'submission':
-				return submissionQuickSubscribePathTemplate;
-			case 'bangumi':
-				return bangumiQuickSubscribePathTemplate;
-			case 'pugv':
-				return pugvQuickSubscribePathTemplate;
-			case 'manga':
-				return mangaQuickSubscribePathTemplate;
-			default:
-				return '';
-		}
+	function getQuickSubscriptionTemplate(target: QuickSubscribeTarget): string {
+		const resolved = resolveQuickSubscribePath(
+			{ quick_subscribe_paths: quickSubscribePaths },
+			target.platform,
+			target.sourceType,
+			quickSubscribeLegacyPaths
+		).trim();
+		// resolve 的兜底值只表示「没配模板」，不当作可套用的路径
+		return resolved === DEFAULT_QUICK_SUBSCRIBE_TEMPLATE ? '' : resolved;
 	}
 
-	$: currentQuickSubscriptionType =
-		sourcePlatform !== 'bilibili' ? getYouTubeQuickSubscriptionType(youtubeSourceType) : sourceType;
-	$: currentQuickSubscriptionTemplate =
-		currentQuickSubscriptionType === 'favorite'
-			? favoriteQuickSubscribePathTemplate.trim()
-			: currentQuickSubscriptionType === 'collection'
-				? collectionQuickSubscribePathTemplate.trim()
-				: currentQuickSubscriptionType === 'submission'
-					? submissionQuickSubscribePathTemplate.trim()
-					: currentQuickSubscriptionType === 'bangumi'
-						? bangumiQuickSubscribePathTemplate.trim()
-						: currentQuickSubscriptionType === 'pugv'
-							? pugvQuickSubscribePathTemplate.trim()
-							: currentQuickSubscriptionType === 'manga'
-								? mangaQuickSubscribePathTemplate.trim()
-								: '';
+	$: quickSubscribeLegacyPaths = {
+		favorite: favoriteQuickSubscribePathTemplate,
+		collection: collectionQuickSubscribePathTemplate,
+		submission: submissionQuickSubscribePathTemplate,
+		bangumi: bangumiQuickSubscribePathTemplate,
+		pugv: pugvQuickSubscribePathTemplate,
+		manga: mangaQuickSubscribePathTemplate
+	};
+
+	$: currentQuickSubscriptionTarget =
+		sourcePlatform === 'bilibili'
+			? ({ platform: 'bilibili', sourceType, category: sourceType } as QuickSubscribeTarget)
+			: getYouTubeQuickSubscriptionType(youtubeSourceType);
+	$: currentQuickSubscriptionTemplate = (() => {
+		const resolved = resolveQuickSubscribePath(
+			{ quick_subscribe_paths: quickSubscribePaths },
+			currentQuickSubscriptionTarget.platform,
+			currentQuickSubscriptionTarget.sourceType,
+			quickSubscribeLegacyPaths
+		).trim();
+		return resolved === DEFAULT_QUICK_SUBSCRIBE_TEMPLATE ? '' : resolved;
+	})();
 
 	function sanitizeQuickSubscriptionName(value: string): string {
 		// eslint-disable-next-line no-control-regex -- 文件名净化需要过滤控制字符，非笔误
@@ -705,13 +709,17 @@
 	$: downloadFilePathPreview = buildDownloadFilePathPreview();
 
 	function applyQuickSubscriptionPath(
-		type: VideoCategory,
+		target: VideoCategory | QuickSubscribeTarget,
 		sourceName: string,
 		force = false
 	): boolean {
 		if (isMergingBangumi) return false;
 
-		const template = getQuickSubscriptionTemplate(type).trim();
+		const resolvedTarget: QuickSubscribeTarget =
+			typeof target === 'string'
+				? { platform: 'bilibili', sourceType: target, category: target }
+				: target;
+		const template = getQuickSubscriptionTemplate(resolvedTarget).trim();
 		if (!template || !sourceName.trim()) return false;
 		if (!force && path.trim() && path !== lastAutoAppliedPath) return false;
 
@@ -724,7 +732,7 @@
 	}
 
 	function handleNameInput() {
-		applyQuickSubscriptionPath(currentQuickSubscriptionType, name, false);
+		applyQuickSubscriptionPath(currentQuickSubscriptionTarget, name, false);
 	}
 
 	async function loadQuickSubscriptionTemplates() {
@@ -741,6 +749,7 @@
 		bangumiQuickSubscribePathTemplate = config.bangumi_quick_subscribe_path || '';
 		pugvQuickSubscribePathTemplate = config.pugv_quick_subscribe_path || '';
 		mangaQuickSubscribePathTemplate = config.manga_quick_subscribe_path || '';
+		quickSubscribePaths = config.quick_subscribe_paths ?? {};
 		globalFilterOptionDefault = filterOptionFromConfig(config);
 		if (filterOptionInheritGlobal) {
 			filterOptionDraft = cloneFilterOption(globalFilterOptionDefault);
@@ -3670,20 +3679,32 @@
 	}
 
 	$: batchSelectedTemplate = (() => {
-		const selectedSourceType = getBatchSelectedSourceType();
-		if (selectedSourceType === 'favorite') return favoriteQuickSubscribePathTemplate.trim();
-		if (selectedSourceType === 'collection') return collectionQuickSubscribePathTemplate.trim();
-		if (selectedSourceType === 'submission') return submissionQuickSubscribePathTemplate.trim();
-		if (selectedSourceType === 'bangumi') return bangumiQuickSubscribePathTemplate.trim();
-		if (selectedSourceType === 'pugv') return pugvQuickSubscribePathTemplate.trim();
-		if (selectedSourceType === 'manga') return mangaQuickSubscribePathTemplate.trim();
-		return '';
+		const target =
+			sourcePlatform === 'bilibili'
+				? ({
+						platform: 'bilibili',
+						sourceType: getBatchSelectedSourceType() ?? 'submission',
+						category: (getBatchSelectedSourceType() ?? 'submission') as VideoCategory
+					} as QuickSubscribeTarget)
+				: getYouTubeQuickSubscriptionType(youtubeSourceType);
+		const resolved = resolveQuickSubscribePath(
+			{ quick_subscribe_paths: quickSubscribePaths },
+			target.platform,
+			target.sourceType,
+			quickSubscribeLegacyPaths
+		).trim();
+		return resolved === DEFAULT_QUICK_SUBSCRIBE_TEMPLATE ? '' : resolved;
 	})();
-
 	function getBatchPathForItem(item: BatchSelectedItem): string {
 		const customPathOrTemplate = batchBasePath.trim();
 		const fallbackTemplate = getQuickSubscriptionTemplate(
-			getSourceTypeFromBatchItem(item) as VideoCategory
+			sourcePlatform === 'bilibili'
+				? ({
+						platform: 'bilibili',
+						sourceType: getSourceTypeFromBatchItem(item),
+						category: getSourceTypeFromBatchItem(item) as VideoCategory
+					} as QuickSubscribeTarget)
+				: getYouTubeQuickSubscriptionType(youtubeSourceType)
 		).trim();
 		const effectivePathOrTemplate = customPathOrTemplate || fallbackTemplate;
 		if (!effectivePathOrTemplate) {
@@ -4861,7 +4882,7 @@
 										variant="outline"
 										disabled={!name.trim() || isMergingBangumi}
 										onclick={() =>
-											applyQuickSubscriptionPath(currentQuickSubscriptionType, name, true)}
+											applyQuickSubscriptionPath(currentQuickSubscriptionTarget, name, true)}
 									>
 										套用快捷模板
 									</Button>
