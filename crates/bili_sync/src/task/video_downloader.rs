@@ -1215,30 +1215,47 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
             .await
             .unwrap_or_default();
         let mut external_parts: Vec<String> = Vec::new();
-        for label in ["YouTube", "抖音", "TikTok"] {
+        for (key, label) in [
+            (crate::config::SCAN_PLATFORM_YOUTUBE, "YouTube"),
+            (crate::config::SCAN_PLATFORM_DOUYIN, "抖音"),
+            (crate::config::SCAN_PLATFORM_TIKTOK, "TikTok"),
+        ] {
             let group: Vec<&bili_sync_entity::youtube_source::Model> = external_sources
                 .iter()
                 .filter(|source| crate::youtube::source_platform_label(source) == label)
                 .collect();
+            let paused_note = paused_platform_note(config.is_scan_platform_paused(key));
             if group.is_empty() {
-                external_parts.push(format!("{label} 0 个"));
+                if paused_note.is_empty() {
+                    external_parts.push(format!("{label} 0 个"));
+                } else {
+                    external_parts.push(format!("{label} 0 个（平台监控已暂停）"));
+                }
                 continue;
             }
             let enabled = group.iter().filter(|source| source.enabled).count();
             external_parts.push(format!(
-                "{} {} 个（启用 {}，禁用 {}）",
+                "{} {} 个（启用 {}，禁用 {}{}）",
                 label,
                 group.len(),
                 enabled,
-                group.len().saturating_sub(enabled)
+                group.len().saturating_sub(enabled),
+                paused_note
             ));
         }
 
         if deferred_sources_count > 0 || disabled_sources_count > 0 || !external_sources.is_empty() {
             let external_part = external_parts.join("；");
+            let bilibili_paused_note =
+                paused_platform_note(config.is_scan_platform_paused(crate::config::SCAN_PLATFORM_BILIBILI));
             info!(
-                "开始执行本轮视频下载任务：B站视频源 {} 个（启用 {}，暂缓 {}，禁用 {}）；{}",
-                total_sources_count, due_sources_count, deferred_sources_count, disabled_sources_count, external_part
+                "开始执行本轮视频下载任务：B站视频源 {} 个（启用 {}，暂缓 {}，禁用 {}{}）；{}",
+                total_sources_count,
+                due_sources_count,
+                deferred_sources_count,
+                disabled_sources_count,
+                bilibili_paused_note,
+                external_part
             );
         } else {
             info!("开始执行本轮视频下载任务，共 {} 个启用的视频源", due_sources_count);
@@ -1962,6 +1979,15 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
     }
 }
 
+/// 平台监控总览日志里追加的暂停说明；未暂停时返回空串，保持原有日志格式不变。
+fn paused_platform_note(paused: bool) -> &'static str {
+    if paused {
+        "，平台监控已暂停"
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1970,6 +1996,12 @@ mod tests {
     use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
     use sea_orm::SqlxSqliteConnector;
     use std::fs;
+
+    #[test]
+    fn paused_platform_note_only_marks_paused_platforms() {
+        assert_eq!(paused_platform_note(true), "，平台监控已暂停");
+        assert_eq!(paused_platform_note(false), "");
+    }
 
     async fn create_test_db(prefix: &str) -> DatabaseConnection {
         let mut dir = std::env::temp_dir();
