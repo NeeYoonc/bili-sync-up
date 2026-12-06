@@ -1358,6 +1358,14 @@
 		}
 	}
 
+	// 后端对「没有任何实际变化」的保存请求返回 success=false + 这句固定文案；
+	// 按无变化处理，否则用户不改任何值点保存会看到假的「保存失败」。
+	const NO_CONFIG_CHANGE_MESSAGE = '没有提供有效的配置更新';
+
+	function isNoConfigChange(message: string | undefined): boolean {
+		return (message ?? '').trim() === NO_CONFIG_CHANGE_MESSAGE;
+	}
+
 	async function saveConfig() {
 		// 保存前验证
 		if (!validatePageName(pageName)) {
@@ -1631,6 +1639,10 @@
 				toast.success('保存成功', { description: response.data.message });
 			}
 			openSheet = null; // 关闭抽屉
+		} else if (isNoConfigChange(response.data.message)) {
+			toast.success('没有需要保存的更改');
+			await loadConfig();
+			openSheet = null;
 		} else {
 			toast.error('保存失败', { description: response.data.message });
 		}
@@ -1656,6 +1668,10 @@
 
 		if (response.data.success) {
 			toast.success('保存成功', { description: response.data.message });
+			await loadConfig();
+			openSheet = null;
+		} else if (isNoConfigChange(response.data.message)) {
+			toast.success('没有需要保存的更改');
 			await loadConfig();
 			openSheet = null;
 		} else {
