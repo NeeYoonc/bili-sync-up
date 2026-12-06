@@ -316,6 +316,10 @@ pub struct UpdateConfigRequest {
     pub filename_strict_cleaning: Option<bool>,
     /// 暂停自动监控的平台（bilibili / youtube / douyin / tiktok）
     pub paused_scan_platforms: Option<Vec<String>>,
+    /// 「平台 × 订阅类型」快捷订阅路径模板（key 形如 `youtube:channel`）。
+    ///
+    /// 缺省（None）= 不改；显式传空 map = 清空（不会回退旧字段 seed）。
+    pub quick_subscribe_paths: Option<std::collections::BTreeMap<String, String>>,
     /// 下载暂存目录（留空字符串表示与目标目录相同）
     pub download_staging_dir: Option<String>,
     // 合集目录结构配置

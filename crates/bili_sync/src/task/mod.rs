@@ -157,6 +157,8 @@ pub struct UpdateConfigTask {
     pub filename_strict_cleaning: Option<bool>,
     /// 暂停自动监控的平台（bilibili / youtube / douyin / tiktok）
     pub paused_scan_platforms: Option<Vec<String>>,
+    /// 「平台 × 订阅类型」快捷订阅路径模板
+    pub quick_subscribe_paths: Option<std::collections::BTreeMap<String, String>>,
     /// 下载暂存目录（留空字符串表示与目标目录相同）
     pub download_staging_dir: Option<String>,
     // 合集目录结构配置
@@ -2456,6 +2458,7 @@ impl ConfigTaskQueue {
                 // 文件名严格清洗
                 filename_strict_cleaning: task.filename_strict_cleaning,
                 paused_scan_platforms: task.paused_scan_platforms.clone(),
+                quick_subscribe_paths: task.quick_subscribe_paths.clone(),
                 download_staging_dir: task.download_staging_dir.clone(),
                 // 合集目录结构配置
                 collection_use_season_structure: task.collection_use_season_structure,
@@ -3094,6 +3097,17 @@ mod tests {
         let strict_roundtrip = serde_json::to_string(&strict_task).expect("应能序列化");
         let strict_restored: UpdateConfigTask = serde_json::from_str(&strict_roundtrip).expect("序列化结果应能读回");
         assert_eq!(strict_restored.filename_strict_cleaning, Some(false));
+
+        let quick_raw = r#"{"task_id":"t5","quick_subscribe_paths":{"youtube:channel":"YouTube/{{name}}"}}"#;
+        let quick_task: UpdateConfigTask = serde_json::from_str(quick_raw).expect("快捷订阅路径模板字段应能反序列化");
+        let quick_paths = quick_task.quick_subscribe_paths.clone().expect("字段应存在");
+        assert_eq!(
+            quick_paths.get("youtube:channel").map(String::as_str),
+            Some("YouTube/{{name}}")
+        );
+        let quick_roundtrip = serde_json::to_string(&quick_task).expect("应能序列化");
+        let quick_restored: UpdateConfigTask = serde_json::from_str(&quick_roundtrip).expect("序列化结果应能读回");
+        assert_eq!(quick_restored.quick_subscribe_paths, quick_task.quick_subscribe_paths);
 
         let staging_raw = r#"{"task_id":"t4","download_staging_dir":"/mnt/staging"}"#;
         let staging_task: UpdateConfigTask = serde_json::from_str(staging_raw).expect("应能反序列化暂存目录");

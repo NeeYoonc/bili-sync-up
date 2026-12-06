@@ -601,6 +601,8 @@ pub struct ConfigResponse {
     pub filename_strict_cleaning: bool,
     /// 暂停自动监控的平台（bilibili / youtube / douyin / tiktok）
     pub paused_scan_platforms: Vec<String>,
+    /// 「平台 × 订阅类型」快捷订阅路径模板（key 形如 `youtube:channel`）
+    pub quick_subscribe_paths: std::collections::BTreeMap<String, String>,
     /// 下载暂存目录（未配置时为空字符串）
     pub download_staging_dir: String,
     /// 历史下载暂存目录（切换暂存目录后遗留的旧目录，可在设置页清理残留）
