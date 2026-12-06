@@ -1449,10 +1449,24 @@ async fn fetch_tiktok_favorites(limit: usize, stop_when_known: Option<&HashSet<S
 /// 扫描“我的喜欢”源：官方接口拉取 + 与抖音源一致的入库/增量逻辑。
 pub async fn scan_tiktok_favorite_source(db: &DatabaseConnection, source: &youtube_source::Model) -> Result<u64> {
     let known_video_ids = parse_video_id_set(source.known_video_ids.as_deref());
-    let scan_deleted_videos = source.scan_deleted_videos || source.scan_deleted_videos_once;
-    let stop_when_known = (!scan_deleted_videos).then_some(&known_video_ids);
-    let posts = fetch_tiktok_favorites(usize::MAX, stop_when_known).await?;
-    persist_tiktok_posts(db, source, posts).await
+    let full_scan_due = crate::youtube::external_full_scan_due(source, Local::now().naive_local());
+    let stop_when_known = (!full_scan_due).then_some(&known_video_ids);
+    let mut full_scan_performed = stop_when_known.is_none();
+    let mut posts = fetch_tiktok_favorites(usize::MAX, stop_when_known).await?;
+    if stop_when_known.is_some()
+        && crate::youtube::incremental_scan_needs_full_rescan(
+            &posts.iter().map(|post| post.id.clone()).collect::<HashSet<String>>(),
+            &known_video_ids,
+        )
+    {
+        info!(
+            source_id = source.id,
+            "TikTok 喜欢源增量窗口与已知视频没有任何交集，本轮补一次全量扫描"
+        );
+        posts = fetch_tiktok_favorites(usize::MAX, None).await?;
+        full_scan_performed = true;
+    }
+    persist_tiktok_posts(db, source, posts, full_scan_performed).await
 }
 
 /// 扫描“TikTok 作者”源：官方 `api/creator/item_list/` Web API 拉取 + 统一入库/增量逻辑。
@@ -1463,10 +1477,24 @@ pub async fn scan_tiktok_favorite_source(db: &DatabaseConnection, source: &youtu
 pub async fn scan_tiktok_user_source(db: &DatabaseConnection, source: &youtube_source::Model) -> Result<u64> {
     let sec_uid = resolve_tiktok_sec_uid_public(&source.url).await?;
     let known_video_ids = parse_video_id_set(source.known_video_ids.as_deref());
-    let scan_deleted_videos = source.scan_deleted_videos || source.scan_deleted_videos_once;
-    let stop_when_known = (!scan_deleted_videos).then_some(&known_video_ids);
-    let posts = fetch_tiktok_creator_posts(&sec_uid, usize::MAX, stop_when_known).await?;
-    persist_tiktok_posts(db, source, posts).await
+    let full_scan_due = crate::youtube::external_full_scan_due(source, Local::now().naive_local());
+    let stop_when_known = (!full_scan_due).then_some(&known_video_ids);
+    let mut full_scan_performed = stop_when_known.is_none();
+    let mut posts = fetch_tiktok_creator_posts(&sec_uid, usize::MAX, stop_when_known).await?;
+    if stop_when_known.is_some()
+        && crate::youtube::incremental_scan_needs_full_rescan(
+            &posts.iter().map(|post| post.id.clone()).collect::<HashSet<String>>(),
+            &known_video_ids,
+        )
+    {
+        info!(
+            source_id = source.id,
+            "TikTok 作者源增量窗口与已知视频没有任何交集，本轮补一次全量扫描"
+        );
+        posts = fetch_tiktok_creator_posts(&sec_uid, usize::MAX, None).await?;
+        full_scan_performed = true;
+    }
+    persist_tiktok_posts(db, source, posts, full_scan_performed).await
 }
 
 /// 本地缓存：`@用户名 → secUid`。
@@ -1583,6 +1611,7 @@ async fn persist_tiktok_posts(
     db: &DatabaseConnection,
     source: &youtube_source::Model,
     posts: Vec<TikTokPost>,
+    full_scan_performed: bool,
 ) -> Result<u64> {
     let selected_history = source
         .selected_videos
@@ -1721,6 +1750,9 @@ async fn persist_tiktok_posts(
     active.deleted_video_ids = Set(serialize_video_id_set(&deleted_video_ids)?);
     active.scan_deleted_videos_once = Set(false);
     active.last_scan_at = Set(Some(now_standard_string()));
+    if full_scan_performed {
+        active.last_full_scan_at = Set(Some(now_standard_string()));
+    }
     active.update(db).await?;
     notify_video_sources_changed();
     if added > 0 {
@@ -2880,17 +2912,36 @@ async fn fetch_tiktok_playlist_videos(
 /// 扫描“收藏夹”源：拉取播放列表视频并入库。
 pub async fn scan_tiktok_collection_source(db: &DatabaseConnection, source: &youtube_source::Model) -> Result<u64> {
     let known_video_ids = parse_video_id_set(source.known_video_ids.as_deref());
-    let scan_deleted_videos = source.scan_deleted_videos || source.scan_deleted_videos_once;
-    let stop_when_known = (!scan_deleted_videos).then_some(&known_video_ids);
+    let full_scan_due = crate::youtube::external_full_scan_due(source, Local::now().naive_local());
+    let stop_when_known = (!full_scan_due).then_some(&known_video_ids);
+    let mut full_scan_performed = stop_when_known.is_none();
     // “全部收藏”兜底入口（get_tiktok_playlists 对自有账号返回的标记链接）：
     // 直接走 /api/user/collect/item_list/ 拉取当前账号收藏的全部视频。
-    let posts = if source.url.to_ascii_lowercase().contains("/collect/favorites") {
+    let mut posts = if source.url.to_ascii_lowercase().contains("/collect/favorites") {
         fetch_tiktok_collect_videos(usize::MAX, stop_when_known).await?
     } else {
         let playlist_id = numeric_playlist_id(&source.url).context("无法从 TikTok 播放列表链接识别播放列表 ID")?;
         fetch_tiktok_playlist_videos(playlist_id, usize::MAX, stop_when_known).await?
     };
-    persist_tiktok_posts(db, source, posts).await
+    if stop_when_known.is_some()
+        && crate::youtube::incremental_scan_needs_full_rescan(
+            &posts.iter().map(|post| post.id.clone()).collect::<HashSet<String>>(),
+            &known_video_ids,
+        )
+    {
+        info!(
+            source_id = source.id,
+            "TikTok 收藏夹增量窗口与已知视频没有任何交集，本轮补一次全量扫描"
+        );
+        posts = if source.url.to_ascii_lowercase().contains("/collect/favorites") {
+            fetch_tiktok_collect_videos(usize::MAX, None).await?
+        } else {
+            let playlist_id = numeric_playlist_id(&source.url).context("无法从 TikTok 播放列表链接识别播放列表 ID")?;
+            fetch_tiktok_playlist_videos(playlist_id, usize::MAX, None).await?
+        };
+        full_scan_performed = true;
+    }
+    persist_tiktok_posts(db, source, posts, full_scan_performed).await
 }
 
 fn numeric_playlist_id(value: &str) -> Option<&str> {
@@ -4923,6 +4974,7 @@ mod tests {
             scan_deleted_videos_once: false,
             deleted_video_ids: None,
             last_scan_at: None,
+            last_full_scan_at: None,
             created_at: "2026-01-01 00:00:00".to_string(),
         }
     }

@@ -96,6 +96,9 @@ const SOURCE_VIDEO_PREVIEW_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 const YOUTUBE_SCAN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// 增量扫描时每个标签页最多枚举的条数（videos/live/shorts 各自生效）。
 const YOUTUBE_INCREMENTAL_PLAYLIST_END: u32 = 500;
+/// 外源「扫描已删除」全量枚举的冷却时间（小时）：开启删除检测后，每 24 小时才全量
+/// 枚举一次，其余轮次只走增量窗口——否则 1.6 万订阅的频道每轮都要十几分钟。
+const EXTERNAL_DELETED_SCAN_INTERVAL_HOURS: i64 = 24;
 
 /// 扫描失败告警静默期：同一来源失败后 6 小时内不重复打 WARN，避免私有源
 /// （稍后再看/喜欢/订阅）登录失效时每轮（约 20 分钟）刷屏告警。
@@ -3514,20 +3517,125 @@ fn ytdlp_flat_item_cover_url(item: &serde_json::Value) -> Option<String> {
 /// 只有「YouTube 频道 + 已有历史记录 + 未开启扫描已删除视频」才返回上限：
 /// 新视频总在各标签页顶部，限 500 条足够；用户开启「扫描已删除视频」时必须
 /// 全量枚举才能发现被删条目。TikTok / 抖音 / 播放列表等来源行为不变。
+/// 本轮扫描是否需要全量枚举（用来发现被删除的作品）。
+///
+/// - 「扫描一次」总是全量；
+/// - 常规删除检测只在距上次全量满 [`EXTERNAL_DELETED_SCAN_INTERVAL_HOURS`] 小时（或
+///   从未记录）时才全量，其余轮次走增量窗口；
+/// - 没开删除检测就永远增量。
+pub(crate) fn external_full_scan_due(source: &youtube_source::Model, now: chrono::NaiveDateTime) -> bool {
+    if source.scan_deleted_videos_once {
+        return true;
+    }
+    if !source.scan_deleted_videos {
+        return false;
+    }
+    let Some(last_full_scan_at) = source.last_full_scan_at.as_deref() else {
+        return true;
+    };
+    let Ok(last_full_scan) = chrono::NaiveDateTime::parse_from_str(last_full_scan_at.trim(), "%Y-%m-%d %H:%M:%S")
+    else {
+        return true;
+    };
+    now.signed_duration_since(last_full_scan).num_hours() >= EXTERNAL_DELETED_SCAN_INTERVAL_HOURS
+}
+
+/// 增量窗口是否已经「溢出」：本轮枚举到的 id 和已知历史毫无交集，说明新视频
+/// 多到把已知视频挤出了窗口，继续增量会漏扫描 → 本轮补一次全量。
+pub(crate) fn incremental_scan_needs_full_rescan(scanned: &HashSet<String>, known: &HashSet<String>) -> bool {
+    !known.is_empty() && scanned.is_disjoint(known)
+}
+
+/// 平铺列表条目里可用于比对历史的 id 集合。
+fn flat_playlist_ids(items: &[serde_json::Value]) -> HashSet<String> {
+    items
+        .iter()
+        .filter_map(|item| item.get("id").and_then(|value| value.as_str()).map(str::to_string))
+        .collect()
+}
+
+/// 构建平铺扫描命令（`--flat-playlist --dump-json`）；`playlist_end` 为增量窗口。
+async fn build_flat_scan_command(source: &youtube_source::Model, tiktok: bool, playlist_end: Option<u32>) -> Command {
+    let mut command = ytdlp_command();
+    command.args([
+        "--flat-playlist",
+        "--dump-json",
+        "--ignore-errors",
+        "--no-warnings",
+        // 出口网络挂起/被风控时快速失败：socket 20 秒无数据即超时，重试限制为 3 次，
+        // 避免 yt-dlp 默认 10 次重试把单源扫描拖到数分钟（硬超时见 YOUTUBE_SCAN_TIMEOUT）。
+        "--socket-timeout",
+        "20",
+        "--retries",
+        "3",
+    ]);
+    append_ytdlp_runtime(&mut command).await;
+    if tiktok {
+        // 公开内容无需登录；仅在导入过 TikTok cookies 时携带，不混用 YouTube/抖音 Cookie。
+        crate::tiktok::append_tiktok_cookies(&mut command);
+    } else {
+        append_cookies(&mut command);
+        append_ytdlp_tab_args(&mut command);
+    }
+    append_youtube_proxy(&mut command);
+    if let Some(playlist_end) = playlist_end {
+        // `--playlist-end` 对频道根地址是「每个标签页各自生效」：三个 tab 各取最近 N 条。
+        // 播放列表（playlist）的新条目追加在末尾，所以要配 `--playlist-reverse` 让
+        // `--playlist-end N` 取的是尾部最新的 N 条，而不是最老的 N 条。
+        if source.source_type == "playlist" {
+            command.arg("--playlist-reverse");
+        }
+        command.arg("--playlist-end").arg(playlist_end.to_string());
+    }
+    // 频道的 `/videos`、`/shorts` 和 `/streams` 是三个彼此独立的标签页。
+    // 扫描频道根地址时 yt-dlp 会按频道完整枚举三个标签页；若直接使用用户
+    // 粘贴的 `/videos` 地址，则只会看到普通视频，漏掉 Shorts 和直播回放。
+    // TikTok 作者主页直接扫描即可，无需改写 URL。
+    let scan_url = if !tiktok && source.source_type == "channel" {
+        canonical_channel_url(&source.url)
+    } else {
+        source.url.clone()
+    };
+    command.arg(&scan_url);
+    command
+}
+
+/// 执行平铺扫描并把 stdout 逐行解析成条目列表。
+async fn run_flat_playlist(mut command: Command, platform_label: &str) -> Result<Vec<serde_json::Value>> {
+    let output = tokio::time::timeout(YOUTUBE_SCAN_TIMEOUT, command.output())
+        .await
+        .map_err(|_| anyhow!("扫描 {} 来源超时", platform_label))??;
+    if !output.status.success() {
+        bail!("yt-dlp 扫描失败：{}", command_error(&output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect())
+}
+
+/// 增量扫描时 `--playlist-end` 的取值。
+///
+/// `channel` 与 `playlist` 都支持增量（播放列表靠 `--playlist-reverse` 取尾部最新
+/// 条目）；`subscriptions`（动态聚合）以及 `liked`/`watch_later`（私有列表、顺序
+/// 不稳定）仍全量。触发全量轮次（`full_scan_due`）时也不加窗口。
 fn youtube_incremental_playlist_end(
     source_type: &str,
     known_video_ids_empty: bool,
-    scan_deleted_videos: bool,
+    full_scan_due: bool,
     is_tiktok: bool,
     is_douyin: bool,
 ) -> Option<u32> {
     if is_tiktok || is_douyin {
         return None;
     }
-    if source_type != "channel" || known_video_ids_empty || scan_deleted_videos {
+    if known_video_ids_empty || full_scan_due {
         return None;
     }
-    Some(YOUTUBE_INCREMENTAL_PLAYLIST_END)
+    match source_type {
+        "channel" | "playlist" => Some(YOUTUBE_INCREMENTAL_PLAYLIST_END),
+        _ => None,
+    }
 }
 
 async fn scan_source(db: &DatabaseConnection, source: &youtube_source::Model) -> Result<u64> {
@@ -3562,57 +3670,41 @@ async fn scan_source(db: &DatabaseConnection, source: &youtube_source::Model) ->
     let tiktok = crate::tiktok::is_tiktok_source(source);
     let known_video_ids = parse_video_id_set(source.known_video_ids.as_deref());
     let scan_deleted_videos = source.scan_deleted_videos || source.scan_deleted_videos_once;
-    let mut command = ytdlp_command();
-    command.args([
-        "--flat-playlist",
-        "--dump-json",
-        "--ignore-errors",
-        "--no-warnings",
-        // 出口网络挂起/被风控时快速失败：socket 20 秒无数据即超时，重试限制为 3 次，
-        // 避免 yt-dlp 默认 10 次重试把单源扫描拖到数分钟（硬超时见下方）。
-        "--socket-timeout",
-        "20",
-        "--retries",
-        "3",
-    ]);
-    append_ytdlp_runtime(&mut command).await;
-    if tiktok {
-        // 公开内容无需登录；仅在导入过 TikTok cookies 时携带，不混用 YouTube/抖音 Cookie。
-        crate::tiktok::append_tiktok_cookies(&mut command);
-    } else {
-        append_cookies(&mut command);
-        append_ytdlp_tab_args(&mut command);
-    }
-    append_youtube_proxy(&mut command);
-    if let Some(playlist_end) = youtube_incremental_playlist_end(
+    let full_scan_due = external_full_scan_due(source, Local::now().naive_local());
+    let playlist_end = youtube_incremental_playlist_end(
         &source.source_type,
         known_video_ids.is_empty(),
-        scan_deleted_videos,
+        full_scan_due,
         tiktok,
         is_douyin_source(source),
-    ) {
-        // `--playlist-end` 对频道根地址是「每个标签页各自生效」：三个 tab 各取最近 N 条。
-        command.arg("--playlist-end").arg(playlist_end.to_string());
+    );
+    let mut full_scan_performed = playlist_end.is_none();
+    let mut items = run_flat_playlist(
+        build_flat_scan_command(source, tiktok, playlist_end).await,
+        source_platform_label(source),
+    )
+    .await?;
+    if let Some(playlist_end) = playlist_end {
         info!(
-            "YouTube 视频源「{}」已有历史记录，本次仅枚举每个标签页最近 {} 条",
-            source.name, playlist_end
+            "{} 视频源「{}」已有历史记录，本次仅枚举每个标签页最近 {} 条",
+            source_platform_label(source),
+            source.name,
+            playlist_end
         );
     }
-    // 频道的 `/videos`、`/shorts` 和 `/streams` 是三个彼此独立的标签页。
-    // 扫描频道根地址时 yt-dlp 会按频道完整枚举三个标签页；若直接使用用户
-    // 粘贴的 `/videos` 地址，则只会看到普通视频，漏掉 Shorts 和直播回放。
-    // TikTok 作者主页直接扫描即可，无需改写 URL。
-    let scan_url = if !tiktok && source.source_type == "channel" {
-        canonical_channel_url(&source.url)
-    } else {
-        source.url.clone()
-    };
-    command.arg(&scan_url);
-    let output = tokio::time::timeout(YOUTUBE_SCAN_TIMEOUT, command.output())
-        .await
-        .map_err(|_| anyhow!("扫描 {} 来源超时", source_platform_label(source)))??;
-    if !output.status.success() {
-        bail!("yt-dlp 扫描失败：{}", command_error(&output));
+    if playlist_end.is_some() && incremental_scan_needs_full_rescan(&flat_playlist_ids(&items), &known_video_ids) {
+        // 新视频多到把已知视频挤出增量窗口：继续增量会漏扫描，本轮补一次全量。
+        info!(
+            source_id = source.id,
+            "{} 视频源增量窗口与已知视频没有任何交集，可能新视频超出窗口，本轮补一次全量扫描",
+            source_platform_label(source)
+        );
+        items = run_flat_playlist(
+            build_flat_scan_command(source, tiktok, None).await,
+            source_platform_label(source),
+        )
+        .await?;
+        full_scan_performed = true;
     }
     let mut added = 0;
     let selected_history = source
@@ -3628,10 +3720,7 @@ async fn scan_source(db: &DatabaseConnection, source: &youtube_source::Model) ->
     let mut deleted_video_ids = parse_video_id_set(source.deleted_video_ids.as_deref());
     let mut scanned_video_ids = HashSet::new();
     let mut renamed_uppers: HashSet<(String, String)> = HashSet::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Ok(item) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
+    for item in items {
         let Some(youtube_id) = item.get("id").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) else {
             continue;
         };
@@ -3795,6 +3884,9 @@ async fn scan_source(db: &DatabaseConnection, source: &youtube_source::Model) ->
     active.deleted_video_ids = Set(serialize_video_id_set(&deleted_video_ids)?);
     active.scan_deleted_videos_once = Set(false);
     active.last_scan_at = Set(Some(now_standard_string()));
+    if full_scan_performed {
+        active.last_full_scan_at = Set(Some(now_standard_string()));
+    }
     active.update(db).await?;
     notify_video_sources_changed();
     if added > 0 {
@@ -3872,11 +3964,28 @@ async fn scan_douyin_source(db: &DatabaseConnection, source: &youtube_source::Mo
     let mut deleted_video_ids = parse_video_id_set(source.deleted_video_ids.as_deref());
     let scan_deleted_videos = source.scan_deleted_videos || source.scan_deleted_videos_once;
     // 增量优先：作品按发布时间倒序，翻到整页都是已知视频即提前停止，
-    // 避免每轮全量枚举几十页触发 aweme/post 限流；只有开启扫描删除
-    //（需要全量枚举判断作品是否已消失）时才全量翻页。
-    let stop_when_known = (!scan_deleted_videos).then_some(&known_video_ids);
-    let posts =
+    // 避免每轮全量枚举几十页触发 aweme/post 限流。开启「扫描已删除」后也只每
+    // EXTERNAL_DELETED_SCAN_INTERVAL_HOURS 小时全量翻页一次（用来判断作品是否已消失），
+    // 其余轮次仍走增量窗口。
+    let full_scan_due = external_full_scan_due(source, Local::now().naive_local());
+    let stop_when_known = (!full_scan_due).then_some(&known_video_ids);
+    let mut full_scan_performed = stop_when_known.is_none();
+    let mut posts =
         crate::douyin::fetch_source_posts(&source.source_type, &source.url, usize::MAX, stop_when_known).await?;
+    if stop_when_known.is_some()
+        && incremental_scan_needs_full_rescan(
+            &posts.iter().map(|post| post.id.clone()).collect::<HashSet<String>>(),
+            &known_video_ids,
+        )
+    {
+        // 新作品多到把已知作品挤出增量窗口：继续增量会漏扫描，本轮补一次全量。
+        info!(
+            source_id = source.id,
+            "抖音视频源增量窗口与已知作品没有任何交集，本轮补一次全量扫描"
+        );
+        posts = crate::douyin::fetch_source_posts(&source.source_type, &source.url, usize::MAX, None).await?;
+        full_scan_performed = true;
+    }
     let created = chrono::NaiveDateTime::parse_from_str(&source.created_at, "%Y-%m-%d %H:%M:%S")
         .ok()
         .and_then(|value| Local.from_local_datetime(&value).single())
@@ -4004,6 +4113,9 @@ async fn scan_douyin_source(db: &DatabaseConnection, source: &youtube_source::Mo
     active.deleted_video_ids = Set(serialize_video_id_set(&deleted_video_ids)?);
     active.scan_deleted_videos_once = Set(false);
     active.last_scan_at = Set(Some(now_standard_string()));
+    if full_scan_performed {
+        active.last_full_scan_at = Set(Some(now_standard_string()));
+    }
     active.update(db).await?;
     notify_video_sources_changed();
     if added > 0 {
@@ -12052,6 +12164,7 @@ mod tests {
             scan_deleted_videos_once: false,
             deleted_video_ids: None,
             last_scan_at: None,
+            last_full_scan_at: None,
             created_at: "2026-01-01 00:00:00".to_string(),
         }
     }
@@ -14132,9 +14245,9 @@ mod tests {
         );
     }
 
-    /// 开启「扫描已删除视频」时必须全量枚举，否则发现不了被删条目。
+    /// 全量轮次（删除检测冷却到期或「扫描一次」）不加增量窗口。
     #[test]
-    fn youtube_incremental_playlist_end_skips_deleted_scan() {
+    fn youtube_incremental_playlist_end_skips_full_scan_round() {
         assert_eq!(
             super::youtube_incremental_playlist_end("channel", false, true, false, false),
             None
@@ -14159,13 +14272,104 @@ mod tests {
         );
     }
 
-    /// 播放列表等非频道来源不限制枚举条数。
+    /// 播放列表来源同样走增量（`--playlist-reverse` 保证取的是尾部最新条目）。
     #[test]
-    fn youtube_incremental_playlist_end_skips_non_channel() {
+    fn youtube_incremental_playlist_end_limits_known_playlist() {
         assert_eq!(
             super::youtube_incremental_playlist_end("playlist", false, false, false, false),
+            Some(super::YOUTUBE_INCREMENTAL_PLAYLIST_END)
+        );
+    }
+
+    /// 订阅（动态聚合）与私有列表没有稳定的「最新在尾部」语义，保持全量。
+    #[test]
+    fn youtube_incremental_playlist_end_skips_subscriptions() {
+        assert_eq!(
+            super::youtube_incremental_playlist_end("subscriptions", false, false, false, false),
             None
         );
+    }
+
+    fn naive_time(value: &str) -> chrono::NaiveDateTime {
+        chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S").expect("测试时间应可解析")
+    }
+
+    /// 没开启「扫描已删除视频」时，任何一轮都走增量。
+    #[test]
+    fn external_full_scan_due_is_false_without_deleted_scan() {
+        let mut source = sample_external_source("channel");
+        source.scan_deleted_videos = false;
+        source.scan_deleted_videos_once = false;
+        source.last_full_scan_at = None;
+        assert!(!super::external_full_scan_due(
+            &source,
+            naive_time("2026-12-06 12:00:00")
+        ));
+    }
+
+    /// 开启了删除检测但从未记录全量时间 → 第一轮就全量。
+    #[test]
+    fn external_full_scan_due_without_last_full_scan() {
+        let mut source = sample_external_source("channel");
+        source.scan_deleted_videos = true;
+        source.last_full_scan_at = None;
+        assert!(super::external_full_scan_due(
+            &source,
+            naive_time("2026-12-06 12:00:00")
+        ));
+    }
+
+    /// 删除检测按 24 小时冷却：不足 24 小时走增量，满 24 小时才全量。
+    #[test]
+    fn external_full_scan_due_respects_24h_cooldown() {
+        let mut source = sample_external_source("channel");
+        source.scan_deleted_videos = true;
+
+        source.last_full_scan_at = Some("2026-12-06 00:05:00".to_string());
+        assert!(!super::external_full_scan_due(
+            &source,
+            naive_time("2026-12-06 12:00:00")
+        ));
+
+        source.last_full_scan_at = Some("2026-12-05 11:00:00".to_string());
+        assert!(super::external_full_scan_due(
+            &source,
+            naive_time("2026-12-06 12:00:00")
+        ));
+
+        // 时间格式坏掉时按「从未全量」处理，宁可多扫一次也别漏删。
+        source.last_full_scan_at = Some("不是时间".to_string());
+        assert!(super::external_full_scan_due(
+            &source,
+            naive_time("2026-12-06 12:00:00")
+        ));
+    }
+
+    /// 「扫描一次」不受冷却限制，永远全量。
+    #[test]
+    fn external_full_scan_due_forces_scan_once() {
+        let mut source = sample_external_source("channel");
+        source.scan_deleted_videos = false;
+        source.scan_deleted_videos_once = true;
+        source.last_full_scan_at = Some("2026-12-06 11:59:00".to_string());
+        assert!(super::external_full_scan_due(
+            &source,
+            naive_time("2026-12-06 12:00:00")
+        ));
+    }
+
+    /// 增量窗口里没有任何已知 id → 判定溢出，需要本轮补全量。
+    #[test]
+    fn incremental_window_overflow_needs_full_rescan() {
+        let known: HashSet<String> = ["old-1".to_string(), "old-2".to_string()].into_iter().collect();
+        let scanned: HashSet<String> = ["new-1".to_string(), "new-2".to_string()].into_iter().collect();
+        assert!(super::incremental_scan_needs_full_rescan(&scanned, &known));
+
+        let overlapping: HashSet<String> = ["old-1".to_string(), "new-1".to_string()].into_iter().collect();
+        assert!(!super::incremental_scan_needs_full_rescan(&overlapping, &known));
+
+        // 首次扫描没有已知历史，不算溢出。
+        assert!(!super::incremental_scan_needs_full_rescan(&scanned, &HashSet::new()));
     }
 
     /// 配置镜像基址时替换 yt-dlp 发布基址，并去掉尾部斜杠。

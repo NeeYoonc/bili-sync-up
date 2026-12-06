@@ -41,6 +41,8 @@ pub struct Model {
     pub scan_deleted_videos_once: bool,
     pub deleted_video_ids: Option<String>,
     pub last_scan_at: Option<String>,
+    /// 上次「全量枚举」时间（用于把删除检测降频到 24 小时一次）。
+    pub last_full_scan_at: Option<String>,
     pub created_at: String,
 }
 

@@ -7232,6 +7232,7 @@ mod tests {
             scan_deleted_videos_once: false,
             deleted_video_ids: None,
             last_scan_at: None,
+            last_full_scan_at: None,
             created_at: "2026-01-01 00:00:00".to_string(),
         }
     }
