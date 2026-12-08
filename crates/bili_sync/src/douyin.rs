@@ -57,6 +57,9 @@ const DOUYIN_MOBILE_PROFILE_API: &str = "https://aweme.snssdk.com/aweme/v1/user/
 // 移动端日常（story）接口：UP 的「日常」作品仅在抖音 App 有接口，网页版无对应入口。
 // 需要登录 Cookie；最近 7 天在 active_data.data，更早的按月份在 month_list。
 const DOUYIN_MOBILE_STORY_API: &str = "https://aweme.snssdk.com/aweme/v1/story/profile/list/";
+/// 网页端作者主页接口：移动端用户资料接口（`user/profile/other`）自 2026-12 起
+/// 对部分账号返回 HTTP 200 空 body，无法再稳定取到数字 uid；网页端接口作为兜底。
+const DOUYIN_WEB_USER_PROFILE_API: &str = "https://www.douyin.com/aweme/v1/web/user/profile/other/";
 /// 移动端接口使用 App UA + 伪造设备参数即可匿名访问公开收藏夹。
 const DOUYIN_MOBILE_USER_AGENT: &str = "Dalvik/2.1.0 (Linux; U; Android 9; NX789J Build/PQ3A.190605.05141530)";
 const DOUYIN_COLLECTION_VIDEOS_API: &str = "https://www.douyin.com/aweme/v1/web/collects/video/list/";
@@ -329,6 +332,9 @@ pub struct DouyinPost {
     pub url: String,
     pub title: String,
     pub uploader: String,
+    /// 作者数字 uid；从作品项的 `author.uid` 解析，用于免请求移动端用户资料接口
+    /// 直接拉取「日常」列表（该接口 2026-12 起对部分账号返回空 body）。
+    pub author_uid: Option<String>,
     pub thumbnail: Option<String>,
     pub published_at: Option<String>,
     pub timestamp: Option<i64>,
@@ -1590,7 +1596,10 @@ pub async fn fetch_source_posts(
             let mut posts = fetch_posts_until(&sec_uid, limit, stop_when_known).await?;
             // 合并作者「日常」（story）：日常仅在抖音 App 有接口，网页版无入口。
             // 日常拉取失败不影响普通作品扫描，仅记录告警；成功则按 aweme_id 去重追加。
-            match fetch_user_stories(&sec_uid, limit).await {
+            // 移动端用户资料接口 2026-12 起对部分账号返回 200 空 body，这里优先复用
+            // 作品列表里已有的 author.uid，避免每轮扫描都因取 uid 失败而报警告。
+            let story_uid = posts.iter().find_map(|post| post.author_uid.clone());
+            match fetch_user_stories(&sec_uid, story_uid.as_deref(), limit).await {
                 Ok(stories) => {
                     // 「日常」是最近 7 天发布的最新内容，插入列表开头优先展示，
                     // 避免日常作品被分页 limit 截断到作品列表末尾。
@@ -2053,8 +2062,44 @@ async fn mobile_user_uid(sec_uid: &str) -> Result<String> {
 /// 日常仅在抖音 App 有接口（story/profile/list），网页版没有对应入口，因此
 /// 必须携带登录 Cookie 请求移动端接口。最近 7 天在 active_data.data，更早的
 /// 按月份在 month_list；分页去重后返回原始作品项，供扫描与下载详情复用。
-async fn fetch_story_items(sec_uid: &str, limit: usize) -> Result<Vec<serde_json::Value>> {
-    let uid = mobile_user_uid(sec_uid).await?;
+///
+/// uid 的解析顺序：调用方传入的 `author.uid`（来自同一作者的作品列表，零额外请求）
+/// → 网页端作者主页接口 → 移动端用户资料接口（2026-12 起对部分账号返回 200 空 body，
+/// 仅作最后兜底）。
+async fn story_author_uid(sec_uid: &str, uid_hint: Option<&str>) -> Result<String> {
+    if let Some(uid) = uid_hint.map(str::trim).filter(|uid| !uid.is_empty()) {
+        return Ok(uid.to_string());
+    }
+    match web_user_uid(sec_uid).await {
+        Ok(uid) => Ok(uid),
+        Err(web_error) => match mobile_user_uid(sec_uid).await {
+            Ok(uid) => Ok(uid),
+            Err(mobile_error) => bail!("无法解析抖音作者 uid（网页端：{web_error:#}；移动端：{mobile_error:#}）"),
+        },
+    }
+}
+
+/// 网页端作者主页接口取数字 uid（与作者作品接口同一套签名/Cookie）。
+async fn web_user_uid(sec_uid: &str) -> Result<String> {
+    let pairs = vec![
+        ("sec_user_id", sec_uid.to_string()),
+        ("publish_video_strategy_type", "2".to_string()),
+    ];
+    let json = match signed_get(DOUYIN_WEB_USER_PROFILE_API, pairs.clone()).await {
+        Ok(json) => json,
+        Err(with_webid_error) => {
+            debug!(error = %with_webid_error, "抖音网页端用户资料接口带 webid 失败，改用不带 webid 重试");
+            signed_get_without_webid(DOUYIN_WEB_USER_PROFILE_API, pairs).await?
+        }
+    };
+    ensure_douyin_status_ok(&json, "获取抖音作者 uid")?;
+    json.get("user")
+        .and_then(|user| text(user, &["uid"]))
+        .context("抖音网页端用户资料缺少 uid")
+}
+
+async fn fetch_story_items(sec_uid: &str, uid_hint: Option<&str>, limit: usize) -> Result<Vec<serde_json::Value>> {
+    let uid = story_author_uid(sec_uid, uid_hint).await?;
     let cookie = cookie_header()?;
     let client = reqwest::Client::builder()
         .user_agent(DOUYIN_MOBILE_USER_AGENT)
@@ -2113,8 +2158,8 @@ async fn fetch_story_items(sec_uid: &str, limit: usize) -> Result<Vec<serde_json
 }
 
 /// 拉取抖音作者的「日常」（story）作品列表。
-async fn fetch_user_stories(sec_uid: &str, limit: usize) -> Result<Vec<DouyinPost>> {
-    let items = fetch_story_items(sec_uid, limit).await?;
+async fn fetch_user_stories(sec_uid: &str, uid_hint: Option<&str>, limit: usize) -> Result<Vec<DouyinPost>> {
+    let items = fetch_story_items(sec_uid, uid_hint, limit).await?;
     let mut posts = Vec::new();
     let mut seen = HashSet::new();
     for item in &items {
@@ -2912,7 +2957,7 @@ async fn fetch_douyin_author_detail(
         Err(regular_error) => {
             let fallback = async {
                 let sec_uid = resolve_sec_user_id(source_url).await?;
-                let items = fetch_story_items(&sec_uid, 200).await?;
+                let items = fetch_story_items(&sec_uid, None, 200).await?;
                 let item = find_aweme_in_items(&items, aweme_id).context("日常列表中没有找到该作品")?;
                 Ok::<serde_json::Value, anyhow::Error>(douyin_list_item_with_media(&item, &items))
             }
@@ -3139,7 +3184,7 @@ async fn resolve_douyin_story_media(source_url: &str, detail: &serde_json::Value
             return detail.clone();
         }
     };
-    let items = match fetch_story_items(&sec_uid, 200).await {
+    let items = match fetch_story_items(&sec_uid, None, 200).await {
         Ok(items) => items,
         Err(error) => {
             debug!(
@@ -3356,6 +3401,7 @@ fn parse_post(item: &serde_json::Value) -> Option<DouyinPost> {
         uploader: author
             .and_then(|value| text(value, &["nickname", "unique_id"]))
             .unwrap_or_default(),
+        author_uid: author.and_then(|value| text(value, &["uid"])),
         thumbnail: if is_image_post {
             item.get("images")
                 .and_then(serde_json::Value::as_array)
@@ -3469,6 +3515,8 @@ fn endpoint_display_name(base_url: &str) -> &'static str {
         "抖音作者作品接口"
     } else if base_url.starts_with(DOUYIN_DETAIL_API) {
         "抖音作品详情接口"
+    } else if base_url.starts_with(DOUYIN_WEB_USER_PROFILE_API) {
+        "抖音作者主页接口"
     } else {
         "抖音 Web API"
     }
@@ -3498,6 +3546,7 @@ fn endpoint_needs_sdk_signature(base_url: &str) -> bool {
         || base_url.starts_with(DOUYIN_MIX_AWEME_API)
         || base_url.starts_with(DOUYIN_POST_API)
         || base_url.starts_with(DOUYIN_DETAIL_API)
+        || base_url.starts_with(DOUYIN_WEB_USER_PROFILE_API)
 }
 
 /// 是否允许在未同步 secsdk 会话时回退旧版纯 Rust a_bogus 签名。
@@ -6975,6 +7024,7 @@ mod tests {
                 url: format!("https://www.douyin.com/video/{id}"),
                 title: String::new(),
                 uploader: String::new(),
+                author_uid: None,
                 thumbnail: None,
                 published_at: None,
                 timestamp: None,
@@ -7000,13 +7050,24 @@ mod tests {
             "desc": "测试",
             "create_time": 1700000000,
             "duration": 61500,
-            "author": {"nickname": "作者"},
+            "author": {"nickname": "作者", "uid": "987654321"},
             "video": {"cover": {"url_list": ["https://example.com/a.jpg"]}}
         }))
         .unwrap();
         assert_eq!(post.id, "123");
         assert_eq!(post.duration_seconds, Some(62));
         assert_eq!(post.uploader, "作者");
+        assert_eq!(post.author_uid.as_deref(), Some("987654321"));
+    }
+
+    #[tokio::test]
+    async fn story_author_uid_prefers_works_author_uid_without_network() {
+        // 作品列表已带 author.uid 时不应再请求移动端用户资料接口（该接口 2026-12 起
+        // 对部分账号返回 200 空 body，会导致每轮扫描都打「日常拉取失败」告警）。
+        let uid = story_author_uid("MS4wLjABAAAAexample", Some("987654321"))
+            .await
+            .expect("应直接复用作品里的 author.uid");
+        assert_eq!(uid, "987654321");
     }
 
     #[test]
