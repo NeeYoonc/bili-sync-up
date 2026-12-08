@@ -1847,11 +1847,103 @@ async fn fetch_collection_posts(
                     "获取抖音收藏夹作品失败（{anonymous_error:#}）：该收藏夹可能为私有/需登录可见，请先在设置页导入抖音登录凭证后重试"
                 ));
             };
-            fetch_collection_posts_inner(id, limit, stop_when_known, Some(&cookie))
-                .await
-                .with_context(|| format!("匿名读取抖音收藏夹失败（{anonymous_error:#}），带登录 Cookie 重试也失败"))
+            match fetch_collection_posts_inner(id, limit, stop_when_known, Some(&cookie)).await {
+                Ok(posts) => Ok(posts),
+                Err(cookie_error) => {
+                    // 移动端接口对私有收藏夹/部分账号会直接返回空 body（EOF），带 Cookie 也救不回来；
+                    // 网页端 `collects/video/list` 才是浏览器读取自己收藏夹的真实路径，需要登录 Cookie +
+                    // secsdk 现场签名，私有收藏夹只能走这条路。
+                    match fetch_collection_posts_web(id, limit, stop_when_known).await {
+                        Ok(posts) => {
+                            info!(
+                                collection_id = id,
+                                total = posts.len(),
+                                "抖音移动端收藏夹接口不可用，已改用网页端签名接口读取收藏夹"
+                            );
+                            Ok(posts)
+                        }
+                        Err(web_error) => Err(anyhow!(
+                            "获取抖音收藏夹作品失败：移动端匿名读取失败（{anonymous_error:#}），带 Cookie 重试失败（{cookie_error:#}），网页端签名读取也失败（{web_error:#}）。\
+                             如果这是私有收藏夹，请确认已用电脑端登录助手完整传输抖音登录状态（只导入 cookies.txt 不含 secsdk 签名会话）"
+                        )),
+                    }
+                }
+            }
         }
     }
+}
+
+/// 网页端收藏夹作品列表（`web/collects/video/list`）。
+///
+/// 移动端接口只覆盖公开收藏夹；私有收藏夹必须带登录 Cookie 走网页端签名。
+/// 网页端接口对 `webid` 的校验与「我的喜欢」类似，先带 webid、失败后再去掉 webid 重试一次。
+async fn fetch_collection_posts_web(
+    id: &str,
+    limit: usize,
+    stop_when_known: Option<&HashSet<String>>,
+) -> Result<Vec<DouyinPost>> {
+    let mut cursor = 0i64;
+    let mut posts = Vec::new();
+    let mut seen = HashSet::new();
+    for page_index in 0..1000 {
+        let page_number = page_index + 1;
+        let page_size = page_size_for(limit, posts.len());
+        let mut pairs = common_query_pairs();
+        pairs.extend([
+            ("collects_id", id.to_string()),
+            ("cursor", cursor.to_string()),
+            ("count", page_size.to_string()),
+        ]);
+        let response = match signed_get(DOUYIN_COLLECTION_VIDEOS_API, pairs.clone()).await {
+            Ok(response) => response,
+            Err(with_webid_error) => signed_get_without_webid(DOUYIN_COLLECTION_VIDEOS_API, pairs)
+                .await
+                .with_context(|| {
+                    format!("抖音网页端收藏夹作品接口带 webid 请求失败（{with_webid_error:#}），去 webid 重试也失败")
+                })?,
+        };
+        ensure_douyin_status_ok(&response, "获取抖音收藏夹作品")?;
+        let (page_posts, has_more, cursor_hint) = parse_collection_web_page(&response);
+        log_douyin_scan_progress("收藏夹作品", id, page_number, posts.len() + page_posts.len(), has_more);
+        if all_posts_known(&page_posts, stop_when_known) {
+            break;
+        }
+        for post in page_posts {
+            if seen.insert(post.id.clone()) {
+                posts.push(post);
+            }
+        }
+        if posts.len() >= limit || !has_more {
+            break;
+        }
+        let next = cursor_hint.unwrap_or(cursor);
+        if next == cursor {
+            break;
+        }
+        cursor = next;
+        tokio::time::sleep(douyin_page_delay().await).await;
+    }
+    Ok(posts)
+}
+
+/// 解析网页端收藏夹作品页：优先 `aweme_list`，兼容 `items`；`has_more` 兼容 0/1 与布尔。
+fn parse_collection_web_page(response: &serde_json::Value) -> (Vec<DouyinPost>, bool, Option<i64>) {
+    let mut posts = Vec::new();
+    for item in response
+        .get("aweme_list")
+        .or_else(|| response.get("items"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(mut post) = parse_post(item) {
+            post.episode_number = extract_episode_number(&post.title);
+            posts.push(post);
+        }
+    }
+    let has_more = response.get("has_more").and_then(value_as_bool).unwrap_or(false);
+    let cursor = response.get("cursor").and_then(value_as_i64);
+    (posts, has_more, cursor)
 }
 
 async fn fetch_collection_posts_inner(
@@ -6494,6 +6586,38 @@ mod tests {
                      .douyin.com\tTRUE\t/\tTRUE\t1826457384\tttwid\txyz\n";
         assert!(is_netscape_douyin_cookie_file(guest));
         assert_eq!(douyin_login_cookie_name(guest), None);
+    }
+
+    /// 网页端收藏夹响应：`aweme_list` + `has_more`(0/1) + `cursor`，标题集号要解析出来。
+    #[test]
+    fn parses_douyin_collection_web_page() {
+        let response = serde_json::json!({
+            "aweme_list": [
+                {"aweme_id": "7001", "desc": "第2集 测试", "author": {"nickname": "甲"}},
+                {"aweme_id": "7002", "desc": "普通视频", "author": {"nickname": "乙"}}
+            ],
+            "has_more": 1,
+            "cursor": 20
+        });
+        let (posts, has_more, cursor) = parse_collection_web_page(&response);
+        assert_eq!(
+            posts.iter().map(|post| post.id.as_str()).collect::<Vec<_>>(),
+            ["7001", "7002"]
+        );
+        assert_eq!(posts[0].episode_number, Some(2));
+        assert!(has_more);
+        assert_eq!(cursor, Some(20));
+    }
+
+    /// 兼容 `items` 字段；`has_more` 缺失/为 0 时不得继续翻页。
+    #[test]
+    fn parses_douyin_collection_web_page_items_fallback() {
+        let response = serde_json::json!({"items": [{"aweme_id": "8001"}], "has_more": 0});
+        let (posts, has_more, cursor) = parse_collection_web_page(&response);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].id, "8001");
+        assert!(!has_more);
+        assert_eq!(cursor, None);
     }
 
     /// 只要带登录会话 Cookie（含 `#HttpOnly_` 前缀写法）就应放行。
