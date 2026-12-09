@@ -1655,17 +1655,21 @@
 		goto(platform === 'bilibili' ? path : resolve(`/add-source?platform=${platform}`));
 	}
 
-	function sourceEntriesForPlatform() {
-		return platformTab === 'youtube'
+	// 显式接收 tab 参数：legacy 模式下模板里的无参函数调用会被编译成 $.untrack(...)，
+	// platformTab 不会成为 #each 的依赖，切换标签后列表不会重新计算（#351 引入的坑）。
+	function computeSourceEntries(tab: 'youtube' | 'douyin' | 'tiktok' | 'bilibili') {
+		return tab === 'youtube'
 			? Object.entries(YOUTUBE_SOURCE_SECTIONS)
-			: platformTab === 'douyin'
+			: tab === 'douyin'
 				? Object.entries(DOUYIN_SOURCE_SECTIONS)
-				: platformTab === 'tiktok'
+				: tab === 'tiktok'
 					? Object.entries(TIKTOK_SOURCE_SECTIONS)
 					: Object.entries(VIDEO_SOURCES).filter(
 							([, source]) => !isExternalSourceType(source.type)
 						);
 	}
+
+	$: platformSourceEntries = computeSourceEntries(platformTab);
 
 	function getSourcesForSection(sourceConfig: {
 		type: VideoSourceType;
@@ -1855,7 +1859,7 @@
 					</Card>
 				{/if}
 				<div class="grid gap-6">
-					{#each sourceEntriesForPlatform() as [sourceKey, sourceConfig] (sourceKey)}
+					{#each platformSourceEntries as [sourceKey, sourceConfig] (sourceKey)}
 						{@const sources = getSourcesForSection(sourceConfig)}
 						<Card>
 							<CardHeader class="cursor-pointer" onclick={() => toggleCollapse(sourceKey)}>
