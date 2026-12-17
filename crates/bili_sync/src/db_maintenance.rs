@@ -321,6 +321,12 @@ fn backup_timestamp(name: &str) -> Option<String> {
 }
 
 /// 校验备份文件确实是可用的 bili-sync SQLite 数据库。
+///
+/// 同时接受两类库：
+/// - 当前版本：必须含 `video`、`seaql_migrations`、`video_source`、`config_items`；
+/// - 上游 bili-sync 旧版：没有 `video_source` / `config_items`，但有 `video`、
+///   `seaql_migrations` 以及至少一张订阅源表（`collection` / `favorite` /
+///   `submission` / `watch_later`）。旧库导入后会在重启时自动迁移到当前结构。
 async fn validate_backup_is_sqlite(path: &std::path::Path) -> Result<()> {
     use sea_orm::sqlx::sqlite::SqliteConnectOptions;
     use sea_orm::sqlx::SqlitePool;
@@ -334,19 +340,38 @@ async fn validate_backup_is_sqlite(path: &std::path::Path) -> Result<()> {
         .await
         .with_context(|| format!("无法打开备份文件（不是有效的 SQLite 数据库）：{}", path.display()))?;
     let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
-    for table in ["video", "video_source", "config_items", "seaql_migrations"] {
-        let sql = format!(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='{}'",
-            table.replace('\'', "''")
-        );
-        let count = conn
-            .query_one(Statement::from_string(conn.get_database_backend(), sql))
-            .await?
-            .and_then(|row| row.try_get_by_index::<i64>(0).ok())
-            .unwrap_or(0);
-        if count < 1 {
+    let has_table = |table: &str| {
+        let conn = &conn;
+        let table = table.to_string();
+        async move {
+            let sql = format!(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='{}'",
+                table.replace('\'', "''")
+            );
+            let count = conn
+                .query_one(Statement::from_string(conn.get_database_backend(), sql))
+                .await?
+                .and_then(|row| row.try_get_by_index::<i64>(0).ok())
+                .unwrap_or(0);
+            Ok::<_, sea_orm::DbErr>(count >= 1)
+        }
+    };
+    for table in ["video", "seaql_migrations"] {
+        if !has_table(table).await? {
             bail!("备份文件缺少必需的表 {table}，可能不是本程序的数据库备份");
         }
+    }
+    let has_current_tables = has_table("video_source").await? && has_table("config_items").await?;
+    let mut has_upstream_source_table = false;
+    for table in ["collection", "favorite", "submission", "watch_later"] {
+        if has_table(table).await? {
+            has_upstream_source_table = true;
+        }
+    }
+    if !has_current_tables && !has_upstream_source_table {
+        bail!(
+            "备份文件缺少订阅源数据表（video_source / config_items，或上游旧版的 collection / favorite / submission / watch_later），可能不是本程序的数据库备份"
+        );
     }
     pool.close().await;
     Ok(())
@@ -455,6 +480,37 @@ mod tests {
         pool.close().await;
     }
 
+    /// 构造一个最小但有效的「上游 bili-sync 旧版」备份库（没有 video_source / config_items）。
+    async fn make_upstream_backup(path: &std::path::Path) {
+        let options = SqliteConnectOptions::new().filename(path).create_if_missing(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
+        for sql in [
+            "CREATE TABLE video (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE seaql_migrations (version TEXT PRIMARY KEY)",
+            "CREATE TABLE collection (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE favorite (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE submission (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE watch_later (id INTEGER PRIMARY KEY)",
+        ] {
+            conn.execute_unprepared(sql).await.unwrap();
+        }
+        pool.close().await;
+    }
+
+    /// 构造只有指定表的 SQLite 库，用于校验「无关 SQLite」被拒绝。
+    async fn make_tables_backup(path: &std::path::Path, tables: &[&str]) {
+        let options = SqliteConnectOptions::new().filename(path).create_if_missing(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        let conn = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone());
+        for table in tables {
+            conn.execute_unprepared(&format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY)"))
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+    }
+
     async fn temp_dir(prefix: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "{prefix}-{}-{}",
@@ -508,6 +564,71 @@ mod tests {
         let junk = dir.join("junk.sqlite");
         tokio::fs::write(&junk, b"this is not sqlite").await.unwrap();
         assert!(validate_backup_is_sqlite(&junk).await.is_err());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn validate_backup_accepts_upstream_and_rejects_unrelated_sqlite() {
+        let dir = temp_dir("bili-sync-backup-upstream-test").await;
+        let upstream = dir.join("upstream.sqlite");
+        make_upstream_backup(&upstream).await;
+        assert!(
+            validate_backup_is_sqlite(&upstream).await.is_ok(),
+            "上游旧版备份（无 video_source / config_items）应被接受"
+        );
+
+        // 只有 video + seaql_migrations 的无关 SQLite 仍被拒绝
+        let unrelated = dir.join("unrelated.sqlite");
+        make_tables_backup(&unrelated, &["video", "seaql_migrations"]).await;
+        assert!(validate_backup_is_sqlite(&unrelated).await.is_err());
+
+        // 当前版本结构缺了 config_items 也不接受
+        let partial = dir.join("partial.sqlite");
+        make_tables_backup(&partial, &["video", "seaql_migrations", "video_source"]).await;
+        assert!(validate_backup_is_sqlite(&partial).await.is_err());
+
+        // 上游旧版但没有 seaql_migrations 不接受
+        let no_migrations = dir.join("no-migrations.sqlite");
+        make_tables_backup(&no_migrations, &["video", "collection", "favorite"]).await;
+        assert!(validate_backup_is_sqlite(&no_migrations).await.is_err());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn import_upstream_backup_stages_restore_from_import_name() {
+        let dir = temp_dir("bili-sync-import-upstream-test").await;
+        let src = dir.join("upload.sqlite");
+        make_upstream_backup(&src).await;
+        let response = import_backup_at(&dir, &src, "upload.sqlite")
+            .await
+            .expect("上游旧版备份应可导入");
+        assert!(response.success);
+        assert!(response.restart_required);
+        let import_name = response.backup_name.clone().expect("应返回导入后的文件名");
+        assert!(import_name.starts_with("data-import-"));
+        assert!(
+            dir.join(&import_name).is_file(),
+            "导入文件应被改名为 data-import-*.sqlite"
+        );
+        assert!(!src.exists(), "原上传文件应被移走");
+        assert!(dir.join("data.restore.sqlite").is_file());
+        assert!(dir.join("data.restore.marker").is_file());
+        assert_eq!(
+            tokio::fs::read_to_string(dir.join("data.restore.marker"))
+                .await
+                .unwrap(),
+            import_name,
+            "恢复标记应指向改名后的导入文件"
+        );
+        // 导入后的文件仍能通过 stage_restore_at 的二次校验（data-import-* 名称链路）
+        assert!(stage_restore_at(&dir, &import_name).await.is_ok());
+
+        // 目录里已有旧版备份文件不影响导入/恢复链路，也不会被当成垃圾拒绝
+        let legacy_backup = dir.join("data-backup-20250101-000000.sqlite");
+        make_upstream_backup(&legacy_backup).await;
+        assert!(stage_restore_at(&dir, "data-backup-20250101-000000.sqlite")
+            .await
+            .is_ok());
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

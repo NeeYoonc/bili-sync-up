@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tracing::{debug, error, info, warn};
 
+use crate::config::item::DanmakuUpdatePolicy;
 use crate::config::{Config, ConfigBundle};
 use crate::utils::time_format::now_standard_string;
 use bili_sync_entity::entities::{config_item, prelude::ConfigItem};
@@ -258,7 +259,11 @@ impl ConfigManager {
             );
 
             if !dry_run {
-                let legacy: Config = serde_json::from_value(normalized_value).context("从旧版配置构建新配置失败")?;
+                let mut legacy: Config =
+                    serde_json::from_value(normalized_value).context("从旧版配置构建新配置失败")?;
+                // 旧版没有 quick_subscribe_paths：落库前按 6 个旧模板 seed 一次，
+                // 否则首次保存会把空映射写死，之后再也无法从旧字段迁移。
+                legacy.seed_quick_subscribe_paths_from_legacy();
                 self.save_config(&legacy)
                     .await
                     .context("旧版配置写入 config_items 失败")?;
@@ -472,7 +477,8 @@ impl ConfigManager {
 
         let (normalized_value, meta, legacy_unmapped) = self.normalize_legacy_config_value(&raw_value);
 
-        let legacy: Config = serde_json::from_value(normalized_value).context("从旧版配置构建新配置失败")?;
+        let mut legacy: Config = serde_json::from_value(normalized_value).context("从旧版配置构建新配置失败")?;
+        legacy.seed_quick_subscribe_paths_from_legacy();
 
         // 保留完整旧配置，确保零损耗回溯
         self.update_config_item("legacy_config_raw", raw_value).await.ok();
@@ -536,16 +542,45 @@ impl ConfigManager {
             return (normalized, meta, legacy_unmapped);
         };
 
-        // 记录可能无法直接映射的字段
-        for key in [
-            "favorite_default_path",
-            "collection_default_path",
-            "submission_default_path",
-            "notifiers",
-            "version",
+        // 上游旧版「下载目录默认模板」直接对应本项目的「快捷订阅路径模板」。
+        // 迁移后旧字段删除；新字段已显式设置时不覆盖。
+        for (legacy_key, target_key) in [
+            ("favorite_default_path", "favorite_quick_subscribe_path"),
+            ("collection_default_path", "collection_quick_subscribe_path"),
+            ("submission_default_path", "submission_quick_subscribe_path"),
         ] {
+            if let Some(value) = root.remove(legacy_key) {
+                if let Some(text) = value.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                    if root.get(target_key).is_none() {
+                        root.insert(target_key.to_string(), Value::String(text.to_string()));
+                    }
+                }
+            }
+        }
+
+        // 记录可能无法直接映射的字段
+        for key in ["notifiers", "version"] {
             if let Some(value) = root.get(key) {
                 legacy_unmapped.insert(key.to_string(), value.clone());
+            }
+        }
+
+        // 上游 danmaku_update_policy 是 {enabled, milestones:[...]} 两字段，
+        // 本项目是「新鲜/成熟/老化/冷冻」分段策略共 7 个字段。旧结构整体记入
+        // legacy_config_unmapped 留档，enabled 保留，其余参数用当前默认值补齐。
+        if let Some(policy) = root.get("danmaku_update_policy").cloned() {
+            if policy.get("milestones").is_some() {
+                legacy_unmapped.insert("danmaku_update_policy".to_string(), policy.clone());
+                let mut normalized_policy =
+                    serde_json::to_value(DanmakuUpdatePolicy::default()).unwrap_or_else(|_| Value::Object(Map::new()));
+                if let (Some(target), Some(source)) = (normalized_policy.as_object_mut(), policy.as_object()) {
+                    for (key, value) in source {
+                        if key != "milestones" {
+                            target.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+                root.insert("danmaku_update_policy".to_string(), normalized_policy);
             }
         }
 
@@ -1065,5 +1100,165 @@ mod tests {
         assert!(!logged.contains("csrf-secret"));
         assert!(!logged.contains("auth-secret"));
         assert!(!logged.contains("/hook/secret"));
+    }
+
+    /// 上游 bili-sync v2.12 实例里导出的真实 `config` 表 JSON（`_work/upstream/cfg2`）。
+    const UPSTREAM_V2_CONFIG_JSON: &str = r#"{"auth_token":"Wq%9Bb57gblz-XDO","bind_address":"0.0.0.0:12345","credential":{"sessdata":"","bili_jct":"","buvid3":"","dedeuserid":"","ac_time_value":""},"filter_option":{"video_max_quality":"Quality8k","video_min_quality":"Quality360p","audio_max_quality":"QualityHiRES","audio_min_quality":"Quality64k","codecs":["AVC","HEV","AV1"],"no_dolby_video":false,"no_dolby_audio":false,"no_hdr":false,"no_hires":false},"danmaku_option":{"duration":15.0,"font":"黑体","font_size":25,"width_ratio":1.2,"horizontal_gap":20.0,"lane_size":32,"float_percentage":0.5,"bottom_percentage":0.3,"opacity":76,"bold":true,"outline":0.8,"time_offset":0.0},"danmaku_update_policy":{"enabled":false,"milestones":[]},"skip_option":{"no_poster":false,"no_video_nfo":false,"no_upper":false,"no_danmaku":false,"no_subtitle":false},"video_name":"{{title}}","page_name":"{{bvid}}","notifiers":null,"ignore_common_errors":false,"favorite_default_path":"收藏夹/{{name}}","collection_default_path":"合集/{{name}}","submission_default_path":"投稿/{{name}}","interval":1200,"upper_path":"/volume1/AI/bili-sync-up/_work/upstream/cfg2/upper_face","nfo_time_type":"favtime","concurrent_limit":{"video":3,"page":2,"rate_limit":{"limit":4,"duration":250},"download":{"enable":true,"concurrency":4,"threshold":20971520}},"time_format":"%Y-%m-%d","cdn_sorting":false,"try_upower_anyway":false,"version":0}"#;
+
+    async fn config_manager_with_in_memory_db() -> ConfigManager {
+        let db = sea_orm::Database::connect("sqlite::memory:")
+            .await
+            .expect("创建内存测试库失败");
+        let manager = ConfigManager::new(db);
+        manager.ensure_tables_exist().await.expect("创建配置表失败");
+        manager
+            .db
+            .execute_unprepared("CREATE TABLE config (id INTEGER PRIMARY KEY, data TEXT NOT NULL, created_at TEXT)")
+            .await
+            .expect("创建旧版 config 表失败");
+        manager
+    }
+
+    fn upstream_v2_config_value() -> Value {
+        serde_json::from_str(UPSTREAM_V2_CONFIG_JSON).expect("上游配置 JSON 应可解析")
+    }
+
+    #[tokio::test]
+    async fn normalize_upstream_v2_config_maps_paths_and_danmaku_policy() {
+        let manager = config_manager_with_in_memory_db().await;
+        let raw = upstream_v2_config_value();
+        let (normalized, _meta, unmapped) = manager.normalize_legacy_config_value(&raw);
+        let obj = normalized.as_object().expect("归一化结果应为对象");
+        assert_eq!(
+            obj.get("favorite_quick_subscribe_path").and_then(Value::as_str),
+            Some("收藏夹/{{name}}")
+        );
+        assert_eq!(
+            obj.get("collection_quick_subscribe_path").and_then(Value::as_str),
+            Some("合集/{{name}}")
+        );
+        assert_eq!(
+            obj.get("submission_quick_subscribe_path").and_then(Value::as_str),
+            Some("投稿/{{name}}")
+        );
+        assert!(obj.get("favorite_default_path").is_none(), "旧路径字段迁移后应移除");
+        assert!(unmapped.contains_key("danmaku_update_policy"), "旧弹幕策略应留档");
+        assert!(unmapped.contains_key("notifiers"));
+        assert!(
+            !unmapped.contains_key("favorite_default_path"),
+            "已映射的字段不应记为未映射"
+        );
+        let policy = obj
+            .get("danmaku_update_policy")
+            .and_then(Value::as_object)
+            .expect("旧弹幕策略应被归一化为对象");
+        assert_eq!(policy.get("enabled"), Some(&Value::Bool(false)));
+        assert!(!policy.contains_key("milestones"));
+        assert!(policy.get("fresh_days").is_some());
+
+        let config: Config = serde_json::from_value(normalized).expect("归一化配置应能构建当前 Config");
+        assert_eq!(config.interval, 1200);
+        assert_eq!(config.favorite_quick_subscribe_path.as_ref(), "收藏夹/{{name}}");
+        assert_eq!(config.nfo_time_type, crate::config::item::NFOTimeType::FavTime);
+        let credential = config.credential.load();
+        assert!(
+            credential
+                .as_deref()
+                .map(|credential| credential.sessdata.is_empty() && credential.bili_jct.is_empty())
+                .unwrap_or(true),
+            "上游空 credential 应解析为空凭证或 None"
+        );
+    }
+
+    #[tokio::test]
+    async fn normalize_upstream_danmaku_policy_keeps_enabled_and_fills_defaults() {
+        let manager = config_manager_with_in_memory_db().await;
+        let raw = json!({
+            "danmaku_update_policy": {
+                "enabled": true,
+                "milestones": [{ "days": 3, "interval_hours": 6 }]
+            }
+        });
+        let (normalized, _meta, unmapped) = manager.normalize_legacy_config_value(&raw);
+        let policy = normalized
+            .get("danmaku_update_policy")
+            .and_then(Value::as_object)
+            .expect("策略应为对象");
+        assert_eq!(policy.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(policy.get("fresh_days"), Some(&json!(3)));
+        assert_eq!(policy.get("fresh_interval_hours"), Some(&json!(6)));
+        assert!(!policy.contains_key("milestones"));
+        assert_eq!(
+            unmapped.get("danmaku_update_policy").and_then(|v| v.get("enabled")),
+            Some(&json!(true))
+        );
+        assert!(unmapped
+            .get("danmaku_update_policy")
+            .and_then(|v| v.get("milestones"))
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn migrate_upstream_v2_config_into_config_items_and_seed_quick_subscribe_paths() {
+        let manager = config_manager_with_in_memory_db().await;
+        manager
+            .db
+            .execute_unprepared(&format!(
+                "INSERT INTO config (id, data) VALUES (1, '{}')",
+                UPSTREAM_V2_CONFIG_JSON.replace('\'', "''")
+            ))
+            .await
+            .expect("写入旧版配置失败");
+
+        let report = manager.migrate_config_schema(false).await.expect("配置迁移应成功");
+        assert!(report.legacy_detected);
+        assert!(report.applied);
+        assert!(report.unmapped_keys.contains(&"danmaku_update_policy".to_string()));
+        assert!(!report.unmapped_keys.contains(&"favorite_default_path".to_string()));
+        assert!(!report.unmapped_keys.contains(&"submission_default_path".to_string()));
+
+        let bundle = manager.load_config_bundle().await.expect("迁移后应能加载配置");
+        let config = bundle.config;
+        assert_eq!(config.favorite_quick_subscribe_path.as_ref(), "收藏夹/{{name}}");
+        assert_eq!(config.collection_quick_subscribe_path.as_ref(), "合集/{{name}}");
+        assert_eq!(config.submission_quick_subscribe_path.as_ref(), "投稿/{{name}}");
+        assert_eq!(
+            config
+                .quick_subscribe_paths
+                .get("bilibili:favorite")
+                .map(String::as_str),
+            Some("收藏夹/{{name}}")
+        );
+        assert_eq!(
+            config
+                .quick_subscribe_paths
+                .get("bilibili:collection")
+                .map(String::as_str),
+            Some("合集/{{name}}")
+        );
+        assert_eq!(
+            config
+                .quick_subscribe_paths
+                .get("bilibili:submission")
+                .map(String::as_str),
+            Some("投稿/{{name}}")
+        );
+        assert_eq!(config.danmaku_update_policy, DanmakuUpdatePolicy::default());
+
+        let archived = manager
+            .get_config_item("legacy_config_unmapped")
+            .await
+            .expect("读取留档失败")
+            .expect("应有 legacy_config_unmapped 留档");
+        assert!(archived.get("danmaku_update_policy").is_some());
+        let seeded = manager
+            .get_config_item("quick_subscribe_paths")
+            .await
+            .expect("读取 quick_subscribe_paths 失败")
+            .expect("quick_subscribe_paths 应已落库");
+        assert_eq!(
+            seeded.get("bilibili:favorite").and_then(Value::as_str),
+            Some("收藏夹/{{name}}")
+        );
     }
 }

@@ -62,11 +62,13 @@ mod m20260307_000002_add_collection_aggregate_fields;
 mod m20260308_000001_add_collection_episode_order_strategy;
 mod m20260308_000002_add_video_charge_flags;
 mod m20260314_000001_clear_image_proxy_image_data;
+mod m20260324_055217_add_staff;
 mod m20260328_000001_add_scan_deleted_videos_once_field;
 mod m20260330_000001_add_video_file_size_fields;
 mod m20260414_000001_add_danmaku_sync_fields;
 mod m20260415_000001_add_split_chapters_to_sources;
 mod m20260704_000001_add_ai_subtitle_settings;
+mod m20260712_123205_add_filter_option;
 mod m20260718_000001_add_source_filter_option;
 mod m20260719_000001_add_source_download_charge_videos;
 mod m20260729_000001_create_youtube_sources;
@@ -81,6 +83,8 @@ mod m20260802_000004_add_youtube_scan_deleted;
 mod m20260804_000001_add_external_episode_number;
 mod m20260807_000001_add_youtube_video_charge_flags;
 mod m20260821_000001_add_video_skip_reason;
+mod m20260821_025000_mark_empty_tags_for_refetch;
+mod m20260823_000001_add_danmaku_last_synced_at;
 mod m20260826_000001_add_youtube_video_story;
 mod m20260903_000001_add_youtube_video_task_status;
 mod m20260904_000001_backfill_external_task_status_by_files;
@@ -159,11 +163,13 @@ impl MigratorTrait for Migrator {
             Box::new(m20260308_000001_add_collection_episode_order_strategy::Migration),
             Box::new(m20260308_000002_add_video_charge_flags::Migration),
             Box::new(m20260314_000001_clear_image_proxy_image_data::Migration),
+            Box::new(m20260324_055217_add_staff::Migration),
             Box::new(m20260328_000001_add_scan_deleted_videos_once_field::Migration),
             Box::new(m20260330_000001_add_video_file_size_fields::Migration),
             Box::new(m20260414_000001_add_danmaku_sync_fields::Migration),
             Box::new(m20260415_000001_add_split_chapters_to_sources::Migration),
             Box::new(m20260704_000001_add_ai_subtitle_settings::Migration),
+            Box::new(m20260712_123205_add_filter_option::Migration),
             Box::new(m20260718_000001_add_source_filter_option::Migration),
             Box::new(m20260719_000001_add_source_download_charge_videos::Migration),
             Box::new(m20260729_000001_create_youtube_sources::Migration),
@@ -178,6 +184,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20260804_000001_add_external_episode_number::Migration),
             Box::new(m20260807_000001_add_youtube_video_charge_flags::Migration),
             Box::new(m20260821_000001_add_video_skip_reason::Migration),
+            Box::new(m20260821_025000_mark_empty_tags_for_refetch::Migration),
+            Box::new(m20260823_000001_add_danmaku_last_synced_at::Migration),
             Box::new(m20260826_000001_add_youtube_video_story::Migration),
             Box::new(m20260903_000001_add_youtube_video_task_status::Migration),
             Box::new(m20260904_000001_backfill_external_task_status_by_files::Migration),
@@ -360,6 +368,119 @@ mod tests {
         assert!(
             integrity_check_is_ok(&db).await,
             "修复后 PRAGMA integrity_check 未返回 ok"
+        );
+    }
+
+    // 上游 v2.x 的 favorite 已有 enabled / filter_option 列；重建修正 f_id 类型时不能把它们丢掉。
+    #[tokio::test]
+    async fn test_fix_fid_type_rebuild_preserves_upstream_favorite_columns() {
+        let db = Database::connect("sqlite::memory:").await.expect("连接内存数据库失败");
+        db.execute_unprepared(
+            "CREATE TABLE favorite (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                f_id INTEGER UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                latest_row_at TIMESTAMP DEFAULT '1970-01-01 00:00:00' NOT NULL,
+                enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                rule TEXT NULL,
+                filter_option JSON NULL
+            )",
+        )
+        .await
+        .expect("创建 favorite 表失败");
+        db.execute_unprepared(
+            "INSERT INTO favorite (f_id, name, path, created_at, latest_row_at, enabled, rule, filter_option)
+             VALUES (1001, '我的收藏', '/media/收藏', '2026-10-01 10:00:00', '2026-11-01 00:00:00', 0, NULL,
+                     '{\"video_max_quality\":\"Quality4k\"}')",
+        )
+        .await
+        .expect("插入 favorite 失败");
+
+        let manager = SchemaManager::new(&db);
+        m20250531_000001_fix_fid_type::Migration
+            .up(&manager)
+            .await
+            .expect("重建 favorite 迁移执行失败");
+
+        let rows = query_all_sql(
+            &db,
+            "SELECT f_id, enabled, filter_option, latest_row_at FROM favorite".to_owned(),
+        )
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].try_get::<i64>("", "f_id").expect("读取 f_id 失败"), 1001);
+        assert_eq!(
+            rows[0].try_get::<i64>("", "enabled").expect("读取 enabled 失败"),
+            0,
+            "上游已停用的收藏夹 enabled=0 必须保留"
+        );
+        let filter = rows[0]
+            .try_get::<Option<String>>("", "filter_option")
+            .expect("读取 filter_option 失败");
+        assert!(
+            filter.as_deref().is_some_and(|value| value.contains("Quality4k")),
+            "上游 filter_option 必须保留，实际为: {filter:?}"
+        );
+        assert_eq!(
+            rows[0]
+                .try_get::<Option<String>>("", "latest_row_at")
+                .expect("读取 latest_row_at 失败")
+                .as_deref(),
+            Some("2026-11-01 00:00:00")
+        );
+    }
+
+    // 更老的库既没有 latest_row_at，也没有 enabled / filter_option：重建后应使用默认值且不报错。
+    #[tokio::test]
+    async fn test_fix_fid_type_rebuild_supports_old_favorite_without_new_columns() {
+        let db = Database::connect("sqlite::memory:").await.expect("连接内存数据库失败");
+        db.execute_unprepared(
+            "CREATE TABLE favorite (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                f_id INTEGER UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )",
+        )
+        .await
+        .expect("创建旧 favorite 表失败");
+        db.execute_unprepared(
+            "INSERT INTO favorite (f_id, name, path, created_at) VALUES (2002, '旧收藏夹', '/media/old', '2025-01-01 00:00:00')",
+        )
+        .await
+        .expect("插入旧 favorite 失败");
+
+        let manager = SchemaManager::new(&db);
+        m20250531_000001_fix_fid_type::Migration
+            .up(&manager)
+            .await
+            .expect("旧 favorite 重建失败");
+
+        let rows = query_all_sql(
+            &db,
+            "SELECT f_id, name, path, enabled, filter_option FROM favorite".to_owned(),
+        )
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].try_get::<i64>("", "f_id").expect("读取 f_id 失败"), 2002);
+        assert_eq!(
+            rows[0].try_get::<String>("", "name").expect("读取 name 失败"),
+            "旧收藏夹"
+        );
+        assert_eq!(
+            rows[0].try_get::<i64>("", "enabled").expect("读取 enabled 失败"),
+            1,
+            "缺省 enabled 应与后续 m20250613_000002 的默认值一致（启用）"
+        );
+        assert!(
+            rows[0]
+                .try_get::<Option<String>>("", "filter_option")
+                .expect("读取 filter_option 失败")
+                .is_none(),
+            "缺省 filter_option 应为 NULL"
         );
     }
 }
