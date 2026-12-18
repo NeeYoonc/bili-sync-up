@@ -64,6 +64,19 @@ fn source_type_label(source_type: SourceType) -> &'static str {
     }
 }
 
+/// 扫描源类型对应的数据库 source_type 字符串（与删除接口、`delete_video_source_record_exists` 一致）。
+fn source_type_storage_key(source_type: SourceType) -> &'static str {
+    match source_type {
+        SourceType::Collection => "collection",
+        SourceType::Favorite => "favorite",
+        SourceType::Submission => "submission",
+        SourceType::WatchLater => "watch_later",
+        SourceType::Bangumi => "bangumi",
+        SourceType::Pugv => "pugv",
+        SourceType::Manga => "manga",
+    }
+}
+
 fn parse_time_or_min(time_str: Option<&str>) -> NaiveDateTime {
     time_str.and_then(parse_time_string).unwrap_or_else(|| {
         NaiveDateTime::new(
@@ -1109,6 +1122,11 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
             info!("定时扫描任务已恢复");
         }
 
+        // 整轮扫描活动保护：从本轮开始一直到扫描后处理结束都视为「扫描中」，
+        // 覆盖外源扫描与 B 站扫描之间的 set_scanning(false) 空窗，以及扫描结束后的后处理阶段。
+        // 释放由 guard 自动完成；后面的 continue 路径同样会触发 Drop，不会遗留状态。
+        let round_active_guard = TASK_CONTROLLER.round_active_guard();
+
         // 每轮开始时轮转日志文件，便于排查问题
         file_logger::rotate_log_files_for_new_round();
 
@@ -1489,6 +1507,35 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
                     // 用户暂停不属于“风控中断”。这里不设置 is_interrupted，
                     // 让本轮结束时仍会重置 last_processed_id，避免下一轮出现“视频源数量=0”无法继续扫描的问题。
                     break;
+                }
+
+                // 扫描期间用户可能删除了这个源（删除任务要等本轮结束后才执行，或直删略晚于快照）。
+                // 处理前重查源行是否还在：已被删除就跳过，绝不能继续走 video_source_from / upsert
+                // 把已删源重新写回数据库。
+                match crate::api::handler::delete_video_source_record_exists(
+                    optimized_connection.as_ref(),
+                    source_type_storage_key(source.source_type),
+                    source.id,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        info!(
+                            "视频源「{}」(ID: {}) 已在扫描期间被删除，跳过本轮扫描",
+                            source_type_label(source.source_type),
+                            source.id
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "检查视频源「{}」(ID: {}) 是否存在失败，继续尝试扫描: {:#}",
+                            source_type_label(source.source_type),
+                            source.id,
+                            e
+                        );
+                    }
                 }
 
                 // 视频源间延迟处理（第一个源不延迟）
@@ -1915,6 +1962,10 @@ pub async fn video_downloader(connection: Arc<DatabaseConnection>) {
         } else {
             debug!("任务已暂停，跳过后处理阶段");
         }
+
+        // 扫描后处理（含删除队列）已经结束，整轮扫描活动到此为止；
+        // 必须在这里释放，后面的等待阶段要允许新的删除请求直接处理/立即入队。
+        drop(round_active_guard);
 
         if TASK_CONTROLLER.take_just_resumed() {
             info!("检测到任务刷新信号，跳过等待并立即开始新一轮扫描");
