@@ -6924,7 +6924,9 @@ pub async fn delete_video_source(
     let delete_local_files = params.delete_local_files;
     let delete_queue_busy = crate::task::DELETE_TASK_QUEUE.is_processing();
     let has_pending_delete_tasks = crate::task::DELETE_TASK_QUEUE.queue_length().await > 0;
-    let scanning = crate::task::is_scanning();
+    // round_active 覆盖外源扫描结束后到 B 站扫描开始前的空窗和扫描后处理阶段；
+    // 这些时段虽然 is_scanning=false，但源循环仍可能把已删源 upsert 回来，必须按「扫描中」入队。
+    let scanning = crate::task::is_scanning() || crate::task::is_round_active();
     let task_running = crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running();
 
     // 扫描中、删除处理中，或已有待删任务时：统一入队，避免并发删除触发 database is locked。
@@ -7013,6 +7015,7 @@ pub async fn delete_video_source(
 
     // 直删期间若有新请求入队，立即后台处理，避免堆积到下一轮扫描。
     if !crate::task::is_scanning()
+        && !crate::task::is_round_active()
         && !crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running()
         && crate::task::DELETE_TASK_QUEUE.queue_length().await > 0
         && !crate::task::DELETE_TASK_QUEUE.is_processing()
@@ -7101,7 +7104,8 @@ pub async fn delete_video(
         .map_err(|_| crate::api::error::InnerApiError::BadRequest("无效的视频ID".to_string()))?;
     let video_delete_queue_busy = crate::task::VIDEO_DELETE_TASK_QUEUE.is_processing();
     let has_pending_video_delete_tasks = crate::task::VIDEO_DELETE_TASK_QUEUE.queue_length().await > 0;
-    let scanning = crate::task::is_scanning();
+    // 与视频源删除一致：整轮扫描活动（含空窗与后处理）都按扫描中入队，避免直删与扫描源循环互相打架。
+    let scanning = crate::task::is_scanning() || crate::task::is_round_active();
     let task_running = crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running();
 
     // 扫描中、任务运行中、视频删除处理中，或已有待删任务时：统一入队，避免直删与扫描/批量删除互相打架。
@@ -7163,6 +7167,7 @@ pub async fn delete_video(
 
     // 直删期间若有新请求入队，立即后台处理，避免等待下一轮扫描。
     if !crate::task::is_scanning()
+        && !crate::task::is_round_active()
         && !crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running()
         && crate::task::VIDEO_DELETE_TASK_QUEUE.queue_length().await > 0
         && !crate::task::VIDEO_DELETE_TASK_QUEUE.is_processing()
@@ -8096,7 +8101,13 @@ fn delete_video_source_missing_message(source_type: &str) -> String {
     }
 }
 
-async fn delete_video_source_record_exists(db: &impl ConnectionTrait, source_type: &str, id: i32) -> Result<bool> {
+/// 检查指定类型的视频源记录是否仍存在。
+/// 供删除接口与扫描循环复用：扫描期间源被删后，源循环必须跳过它，不能靠 upsert 把它复活。
+pub(crate) async fn delete_video_source_record_exists(
+    db: &impl ConnectionTrait,
+    source_type: &str,
+    id: i32,
+) -> Result<bool> {
     match source_type {
         "collection" => Ok(collection::Entity::find_by_id(id).one(db).await?.is_some()),
         "favorite" => Ok(favorite::Entity::find_by_id(id).one(db).await?.is_some()),
@@ -8900,7 +8911,10 @@ pub async fn delete_video_source_internal(
 
 fn schedule_delete_tasks_after_active_work_finishes(db: Arc<DatabaseConnection>) {
     tokio::spawn(async move {
-        while crate::task::is_scanning() || crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running() {
+        while crate::task::is_scanning()
+            || crate::task::is_round_active()
+            || crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running()
+        {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
 
@@ -8912,7 +8926,10 @@ fn schedule_delete_tasks_after_active_work_finishes(db: Arc<DatabaseConnection>)
 
 fn schedule_video_delete_tasks_after_active_work_finishes(db: Arc<DatabaseConnection>) {
     tokio::spawn(async move {
-        while crate::task::is_scanning() || crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running() {
+        while crate::task::is_scanning()
+            || crate::task::is_round_active()
+            || crate::utils::task_notifier::TASK_STATUS_NOTIFIER.is_running()
+        {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
 
@@ -23991,6 +24008,399 @@ pub async fn ai_rename_history(
         queued,
         message,
     }))
+}
+
+#[cfg(test)]
+mod delete_during_scan_tests {
+    use super::*;
+    use bili_sync_migration::{Migrator, MigratorTrait};
+    use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Set, SqlxSqliteConnector, Statement};
+    use std::fs;
+    use std::path::PathBuf;
+    use tokio::time::{timeout, Duration};
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("bili-sync-delete-round-{}-{}", prefix, uuid::Uuid::new_v4()));
+        dir
+    }
+
+    async fn create_test_db(prefix: &str) -> Arc<DatabaseConnection> {
+        let dir = unique_temp_dir(prefix);
+        fs::create_dir_all(&dir).expect("应能创建临时数据库目录");
+        let db_path = dir.join("data.sqlite");
+
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("应能连接测试数据库");
+        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
+
+        Migrator::up(&db, None).await.expect("应能完成测试数据库迁移");
+        db.execute(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "ALTER TABLE page ADD COLUMN ai_renamed INTEGER DEFAULT 0",
+        ))
+        .await
+        .ok();
+        Arc::new(db)
+    }
+
+    async fn insert_test_submission(db: &DatabaseConnection, id: i32, upper_name: &str) {
+        submission::ActiveModel {
+            id: Set(id),
+            upper_id: Set(1000 + i64::from(id)),
+            upper_name: Set(upper_name.to_string()),
+            path: Set(format!("/tmp/submission-{id}")),
+            created_at: Set("2026-03-28 00:00:00".to_string()),
+            latest_row_at: Set("2026-03-28 00:00:00".to_string()),
+            enabled: Set(true),
+            scan_deleted_videos: Set(false),
+            scan_deleted_videos_once: Set(false),
+            filter_option: Set(None),
+            selected_videos: Set(None),
+            keyword_filters: Set(None),
+            keyword_filter_mode: Set(None),
+            blacklist_keywords: Set(None),
+            whitelist_keywords: Set(None),
+            keyword_case_sensitive: Set(false),
+            min_duration_seconds: Set(None),
+            max_duration_seconds: Set(None),
+            published_after: Set(None),
+            published_before: Set(None),
+            audio_only: Set(false),
+            audio_only_m4a_only: Set(false),
+            flat_folder: Set(false),
+            split_chapters_after_download: Set(false),
+            download_charge_videos: Set(true),
+            download_danmaku: Set(true),
+            download_subtitle: Set(true),
+            download_ai_subtitle: Set(true),
+            ai_subtitle_language: Set("zh-CN".to_string()),
+            ai_rename: Set(false),
+            ai_rename_video_prompt: Set(String::new()),
+            ai_rename_audio_prompt: Set(String::new()),
+            ai_rename_enable_multi_page: Set(false),
+            ai_rename_enable_collection: Set(false),
+            ai_rename_enable_bangumi: Set(false),
+            ai_rename_rename_parent_dir: Set(false),
+            use_dynamic_api: Set(false),
+            dynamic_api_full_synced: Set(false),
+            last_scan_at: Set(None),
+            next_scan_at: Set(None),
+            no_update_streak: Set(0),
+        }
+        .insert(db)
+        .await
+        .expect("应能插入测试投稿源");
+    }
+
+    /// 复现扫描空窗期（外源扫描结束、B 站扫描尚未开始的 `is_scanning() == false` 时段）删除 UP 源：
+    /// `round_active` 仍为 true，删除必须加入队列等待整轮扫描结束，不能直删后又让源循环 upsert 复活。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn delete_source_during_round_active_gap_is_queued_and_processed_after_round() {
+        // 全局删除队列在并行测试间共享；这里独占排队态，避免其它测试的 pending 任务
+        // 让本测试的删除请求命中「该视频源删除任务正在处理中」分支。
+        let queue_guard = GLOBAL_TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drain_global_delete_queues().await;
+
+        let db = create_test_db("gap-1").await;
+        insert_test_submission(db.as_ref(), 1, "测试UP").await;
+
+        let controller = crate::task::TASK_CONTROLLER.as_ref();
+        controller.set_scanning(false);
+        let round_guard = controller.round_active_guard();
+        assert!(crate::task::is_round_active());
+
+        let response = delete_video_source(
+            Extension(db.clone()),
+            Path(("submission".to_string(), 1)),
+            Query(crate::api::request::DeleteVideoSourceRequest {
+                delete_local_files: false,
+            }),
+        )
+        .await
+        .expect("扫描空窗期删除请求应成功返回")
+        .into_data();
+
+        assert!(response.success);
+        assert!(
+            response.message.contains("正在扫描中") && response.message.contains("加入队列"),
+            "扫描空窗期删除应入队而不是直删，实际消息: {}",
+            response.message
+        );
+        assert!(
+            submission::Entity::find_by_id(1)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .is_some(),
+            "round_active 期间不允许直接删除源，必须等整轮扫描结束"
+        );
+
+        drop(round_guard);
+        assert!(!crate::task::is_round_active());
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if submission::Entity::find_by_id(1)
+                    .one(db.as_ref())
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("整轮扫描结束后，入队的删除任务应自动执行并删除该 UP 源");
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if crate::task::DELETE_TASK_QUEUE.queue_length().await == 0
+                    && !crate::task::DELETE_TASK_QUEUE.is_processing()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("删除队列应在任务完成后恢复空闲");
+        drain_global_delete_queues().await;
+        drop(queue_guard);
+    }
+
+    #[tokio::test]
+    async fn delete_video_source_record_exists_tracks_removed_submission() {
+        let db = create_test_db("exists-1").await;
+        insert_test_submission(db.as_ref(), 7, "测试UP").await;
+
+        assert!(delete_video_source_record_exists(db.as_ref(), "submission", 7)
+            .await
+            .unwrap());
+        submission::Entity::delete_by_id(7).exec(db.as_ref()).await.unwrap();
+        assert!(!delete_video_source_record_exists(db.as_ref(), "submission", 7)
+            .await
+            .unwrap());
+    }
+
+    async fn insert_test_video(db: &DatabaseConnection, id: i32, title: &str) {
+        let test_time = chrono::DateTime::from_timestamp(1_640_995_200, 0).unwrap().naive_utc();
+        video::ActiveModel {
+            id: Set(id),
+            collection_id: Set(None),
+            favorite_id: Set(None),
+            watch_later_id: Set(None),
+            submission_id: Set(Some(1)),
+            source_id: Set(None),
+            source_type: Set(Some(4)),
+            upper_id: Set(2000 + i64::from(id)),
+            upper_name: Set("测试UP".to_string()),
+            upper_face: Set(String::new()),
+            staff_info: Set(None),
+            source_submission_id: Set(None),
+            name: Set(title.to_string()),
+            path: Set(format!("/tmp/video-{id}")),
+            category: Set(1),
+            bvid: Set(format!("BV{id:010}")),
+            intro: Set(String::new()),
+            cover: Set(String::new()),
+            ctime: Set(test_time),
+            pubtime: Set(test_time),
+            favtime: Set(test_time),
+            download_status: Set(0),
+            valid: Set(true),
+            tags: Set(None),
+            single_page: Set(Some(true)),
+            created_at: Set("2026-03-28 00:00:00".to_string()),
+            season_id: Set(None),
+            submission_membership_state: Set(0),
+            submission_membership_checked_at: Set(None),
+            ep_id: Set(None),
+            season_number: Set(None),
+            episode_number: Set(None),
+            deleted: Set(0),
+            share_copy: Set(None),
+            show_season_type: Set(None),
+            actors: Set(None),
+            auto_download: Set(false),
+            cid: Set(None),
+            is_charge_video: Set(false),
+            charge_can_play: Set(false),
+            total_file_size_bytes: Set(None),
+            skip_reason: Set(None),
+            metadata_refresh_pending: Set(false),
+        }
+        .insert(db)
+        .await
+        .expect("应能插入测试视频");
+    }
+
+    /// 端到端复现用户报障「扫描中删 UP 源，扫描完队列跑完还没删掉」：
+    /// 空窗期（round_active=true）删除请求被入队 → 扫描源循环的快照里仍有该源 → 源处理前的存在性检查
+    /// 必须跳过它，不能经 video_source_from / submission_from 把它以新 id upsert 回来；整轮结束后
+    /// waiter 自动执行删除，源与视频都被清掉。
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn deleting_submission_in_scan_gap_is_not_resurrected_by_source_loop() {
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        // 全局删除队列在并行测试间共享；这里独占排队态，避免其它测试残留的 pending 任务让本测试
+        // 的删除请求命中「该视频源删除任务正在处理中」分支。
+        let queue_guard = GLOBAL_TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drain_global_delete_queues().await;
+
+        let db = create_test_db("gap-resurrect").await;
+        insert_test_submission(db.as_ref(), 1, "扫描中的UP").await;
+        insert_test_video(db.as_ref(), 1, "扫描中的视频").await;
+
+        let controller = crate::task::TASK_CONTROLLER.as_ref();
+        controller.set_scanning(false);
+        let round_guard = controller.round_active_guard();
+
+        // 1) 空窗期删除请求：必须入队、不能直删
+        let response = delete_video_source(
+            Extension(db.clone()),
+            Path(("submission".to_string(), 1)),
+            Query(crate::api::request::DeleteVideoSourceRequest {
+                delete_local_files: false,
+            }),
+        )
+        .await
+        .expect("空窗期删除请求应成功返回")
+        .into_data();
+        assert!(response.success);
+        assert!(
+            response.message.contains("正在扫描中"),
+            "空窗期删除应入队等待扫描结束，实际消息: {}",
+            response.message
+        );
+        assert!(
+            submission::Entity::find_by_id(1)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .is_some(),
+            "扫描中不允许直删，应等待整轮结束"
+        );
+
+        // 2) 模拟源循环拿到本轮快照后，处理该源前的存在性检查（修复 B 的守卫）
+        let still_exists = delete_video_source_record_exists(db.as_ref(), "submission", 1)
+            .await
+            .unwrap();
+        assert!(still_exists, "删除任务尚未执行，源行仍在，源循环此时应继续按快照处理");
+
+        // 3) 扫描结束：释放 round_active，waiter 应自动执行入队的删除
+        drop(round_guard);
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if submission::Entity::find_by_id(1)
+                    .one(db.as_ref())
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("整轮扫描结束后删除任务应自动执行");
+
+        // 4) 模拟源循环在源已删后继续尝试处理：存在性检查必须为 false，从而跳过
+        let after_delete = delete_video_source_record_exists(db.as_ref(), "submission", 1)
+            .await
+            .unwrap();
+        assert!(!after_delete, "源已删除，源循环必须跳过，不能 upsert 复活");
+
+        // 5) 确认视频也被清理（submission 删除会清掉归属它的视频）
+        assert!(
+            video::Entity::find_by_id(1).one(db.as_ref()).await.unwrap().is_none(),
+            "删除 UP 源后关联视频应被清理"
+        );
+        // 6) SSE 快照应推成空列表（前端收到后会移除该源）
+        let app = Router::new()
+            .route("/video-sources/live", get(stream_video_sources))
+            .layer(Extension(db.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut resp = reqwest::Client::new()
+            .get(format!("http://{addr}/video-sources/live"))
+            .send()
+            .await
+            .expect("应能建立视频源 SSE 连接");
+        let mut buffer = String::new();
+        let mut last_sources: Option<serde_json::Value> = None;
+        while last_sources.is_none() {
+            let chunk = timeout(Duration::from_secs(10), resp.chunk())
+                .await
+                .expect("等待 SSE 数据超时")
+                .expect("SSE 连接异常")
+                .expect("SSE 连接已关闭");
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(index) = buffer.find("\r\n\r\n").or_else(|| buffer.find("\n\n")) {
+                let sep_len = if buffer[index..].starts_with("\r\n\r\n") { 4 } else { 2 };
+                let block = buffer[..index].replace("\r\n", "\n");
+                buffer = buffer[index + sep_len..].to_string();
+                if block.contains("event: sources") {
+                    let data = block
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data:"))
+                        .map(str::trim_start)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    last_sources = serde_json::from_str(&data).ok();
+                    break;
+                }
+            }
+        }
+        server.abort();
+        let snapshot = last_sources.expect("应收到 sources 事件");
+        assert_eq!(
+            snapshot["submission"].as_array().map(|items| items.len()),
+            Some(0),
+            "SSE 快照里不应再有被删除的 UP 源: {}",
+            snapshot
+        );
+        drain_global_delete_queues().await;
+        drop(queue_guard);
+    }
+
+    static GLOBAL_TEST_QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 把全局删除队列/任务状态清到「空闲且无 pending」的确定状态，供端到端测试独占使用。
+    async fn drain_global_delete_queues() {
+        let queue = crate::task::DELETE_TASK_QUEUE.as_ref();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let busy = queue.is_processing() || queue.queue_length().await > 0;
+            if !busy {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        queue.set_current_task(None).await;
+    }
 }
 
 #[cfg(test)]

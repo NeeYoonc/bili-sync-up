@@ -2591,6 +2591,9 @@ pub struct TaskController {
     pub is_paused: AtomicBool,
     /// 是否正在扫描（用于检测扫描状态）
     pub is_scanning: AtomicBool,
+    /// 整轮扫描活动状态：从一轮扫描开始到扫描后处理结束都为 true，覆盖外源扫描与 B 站扫描之间的空窗，
+    /// 避免扫描期间用户的删除请求被当成空闲请求直删后又被源扫描 upsert 复活。
+    pub round_active: AtomicBool,
     /// 是否刚刚恢复（用于立即开始新扫描）
     pub just_resumed: AtomicBool,
     /// 全局取消令牌，用于取消所有下载任务
@@ -2606,6 +2609,7 @@ impl TaskController {
         Self {
             is_paused: AtomicBool::new(false),
             is_scanning: AtomicBool::new(false),
+            round_active: AtomicBool::new(false),
             just_resumed: AtomicBool::new(false),
             cancellation_token: Arc::new(Mutex::new(CancellationToken::new())),
             downloader: Arc::new(Mutex::new(None)),
@@ -2710,6 +2714,22 @@ impl TaskController {
         self.is_scanning.load(Ordering::SeqCst)
     }
 
+    /// 设置整轮扫描活动状态
+    pub fn set_round_active(&self, round_active: bool) {
+        self.round_active.store(round_active, Ordering::SeqCst);
+    }
+
+    /// 检查整轮扫描是否仍在进行（含外源/B站切换空窗与扫描后处理）
+    pub fn is_round_active(&self) -> bool {
+        self.round_active.load(Ordering::SeqCst)
+    }
+
+    /// 开始一轮扫描活动；返回的 guard 释放时自动结束，保证提前 continue/break 时不会遗留状态。
+    pub fn round_active_guard(&self) -> RoundActiveGuard<'_> {
+        self.set_round_active(true);
+        RoundActiveGuard { controller: self }
+    }
+
     /// 等待直到任务恢复（非阻塞检查）
     pub async fn wait_if_paused(&self) {
         while self.is_paused() {
@@ -2733,6 +2753,17 @@ impl TaskController {
 impl Default for TaskController {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 整轮扫描活动保护：Drop 时清除 `round_active`，避免异常路径遗留「始终在扫描中」。
+pub struct RoundActiveGuard<'a> {
+    controller: &'a TaskController,
+}
+
+impl Drop for RoundActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.controller.set_round_active(false);
     }
 }
 
@@ -2777,6 +2808,11 @@ pub fn resume_scanning() {
 /// 检查是否正在扫描的便捷函数
 pub fn is_scanning() -> bool {
     TASK_CONTROLLER.is_scanning()
+}
+
+/// 检查整轮扫描是否仍处于活动状态（含外源/B站切换空窗与扫描后处理）的便捷函数
+pub fn is_round_active() -> bool {
+    TASK_CONTROLLER.is_round_active()
 }
 
 /// 添加删除任务到队列的便捷函数
@@ -3040,6 +3076,37 @@ mod tests {
         controller.trigger_scan_now();
 
         assert!(controller.take_just_resumed(), "立即刷新后应保留待消费的刷新标记");
+    }
+
+    #[test]
+    fn round_active_guard_sets_flag_until_dropped() {
+        let controller = TaskController::new();
+        assert!(!controller.is_round_active(), "新控制器不应处于扫描活动状态");
+        {
+            let _guard = controller.round_active_guard();
+            assert!(controller.is_round_active(), "guard 存在时整轮扫描应视为活动");
+            controller.set_scanning(false);
+            assert!(!controller.is_scanning(), "扫描标志可因外源结束而暂时为 false");
+            assert!(controller.is_round_active(), "空窗期整轮扫描活动标志必须保持 true");
+        }
+        assert!(!controller.is_round_active(), "guard 释放后应清除活动状态");
+    }
+
+    #[tokio::test]
+    async fn round_active_survives_scanning_gap_and_pause() {
+        let controller = TaskController::new();
+        let guard = controller.round_active_guard();
+
+        // 模拟外源扫描结束：set_scanning(false) 之后到 B 站扫描开始前的空窗
+        controller.set_scanning(true);
+        controller.set_scanning(false);
+        // 模拟暂停（pause 会把 is_scanning 置 false）
+        controller.pause().await;
+        assert!(!controller.is_scanning());
+        assert!(controller.is_round_active(), "空窗与暂停都不应提前结束整轮扫描活动");
+
+        drop(guard);
+        assert!(!controller.is_round_active(), "guard 释放后应结束整轮扫描活动");
     }
 
     #[tokio::test]
