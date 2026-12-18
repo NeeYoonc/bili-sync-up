@@ -62,6 +62,12 @@ const YTDLP_DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(90);
 const YTDLP_RELEASE_BASE_URL: &str = "https://r2d.dnof.net/files/tools/yt-dlp";
 /// GitHub 官方发布基址：r2d 镜像下载失败时的兜底源（做法同 aria2_downloader.rs 的国内镜像）。
 const YTDLP_OFFICIAL_RELEASE_BASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+/// GitHub 上指定 tag 的官方发布资产基址（手动更新按检查到的版本精确下载）。
+const YTDLP_GITHUB_RELEASE_DOWNLOAD_BASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/download";
+/// yt-dlp Git 仓库的最新 Release 接口（手动检查更新用）。
+const YTDLP_GITHUB_LATEST_RELEASE_API: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+/// 检查 yt-dlp 最新版本的请求超时。
+const YTDLP_RELEASE_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// 镜像目录环境变量：非空时替换 yt-dlp 官方发布基址（需同时提供同名资产与 SHA2-256SUMS）。
 const YTDLP_MIRROR_BASE_ENV: &str = "BILI_SYNC_YTDLP_MIRROR_BASE";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
@@ -361,6 +367,16 @@ pub struct YouTubeStatusResponse {
 }
 
 #[derive(Debug, Serialize)]
+pub struct YtDlpUpdateResponse {
+    /// 本次是否真的下载并替换了 yt-dlp。
+    pub updated: bool,
+    pub previous_version: Option<String>,
+    pub current_version: Option<String>,
+    pub latest_version: String,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct YouTubeLoginResponse {
     pub logged_in: bool,
     pub message: String,
@@ -394,6 +410,76 @@ pub async fn youtube_status() -> Result<ApiResponse<YouTubeStatusResponse>, ApiE
         cookie_path: youtube_cookie_file()
             .map(|path| path.display().to_string())
             .unwrap_or_default(),
+    }))
+}
+
+/// 手动检查并更新 yt-dlp。
+///
+/// 从 yt-dlp 的 GitHub 仓库读取最新 Release 版本；本机版本较旧（或尚未安装）时，
+/// 下载该版本对应的官方构建，校验 `SHA2-256SUMS` 后替换本机 yt-dlp。
+pub async fn update_ytdlp() -> Result<ApiResponse<YtDlpUpdateResponse>, ApiError> {
+    if std::env::var("BILI_SYNC_YTDLP_PATH").is_ok_and(|path| !path.trim().is_empty()) {
+        return Err(ApiError::bad_request(
+            "已通过 BILI_SYNC_YTDLP_PATH 指定自定义 yt-dlp，程序不会覆盖它，请手动更新该文件",
+        ));
+    }
+    let package = current_ytdlp_package().ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "当前系统架构暂不支持自动更新 yt-dlp（{}-{}），请手动更新或设置 BILI_SYNC_YTDLP_PATH",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    })?;
+
+    let _guard = ytdlp_install_lock().lock().await;
+    let previous = ytdlp_version().await;
+    let latest = fetch_latest_ytdlp_release_version()
+        .await
+        .with_context(|| "检查 yt-dlp 最新版本失败")?;
+    if previous
+        .as_deref()
+        .is_some_and(|version| !ytdlp_update_needed(Some(version), &latest))
+    {
+        let current = previous.clone().unwrap_or_else(|| latest.clone());
+        return Ok(ApiResponse::ok(YtDlpUpdateResponse {
+            updated: false,
+            previous_version: previous,
+            current_version: Some(current),
+            latest_version: latest.clone(),
+            message: format!("yt-dlp 已是最新版本（{latest}）"),
+        }));
+    }
+
+    let binary_path = managed_ytdlp_path(package);
+    let release_base = ytdlp_official_release_base_for_version(&latest);
+    download_and_install_ytdlp_from_base(package, &binary_path, previous.as_deref(), &release_base)
+        .await
+        .with_context(|| "更新 yt-dlp 失败")?;
+    invalidate_ytdlp_version_cache();
+    clear_ytdlp_upgrade_cooldown();
+    let installed = ytdlp_version_at(&binary_path)
+        .await
+        .ok_or_else(|| anyhow!("yt-dlp 更新完成后执行校验失败：{}", binary_path.display()))?;
+    if ytdlp_update_needed(Some(&installed), &latest) {
+        return Err(ApiError::from(anyhow!(
+            "yt-dlp 更新后版本仍为 {installed}，低于 GitHub 最新版本 {latest}"
+        )));
+    }
+    info!(
+        previous = previous.as_deref().unwrap_or("未安装"),
+        version = %installed,
+        "yt-dlp 手动更新完成"
+    );
+    let message = match previous.as_deref() {
+        Some(current) => format!("yt-dlp 已从 {current} 更新到 {installed}"),
+        None => format!("yt-dlp 未安装，已安装 {installed}"),
+    };
+    Ok(ApiResponse::ok(YtDlpUpdateResponse {
+        updated: true,
+        previous_version: previous,
+        current_version: Some(installed),
+        latest_version: latest,
+        message,
     }))
 }
 
@@ -9948,6 +10034,40 @@ fn ytdlp_version_at_least(version: &str, want: (u32, u32, u32)) -> bool {
     got >= want
 }
 
+/// 把 yt-dlp 版本号（如 `2026.12.12`、`v2026.12.12`，开发版可能带额外后缀）拆成数字段，
+/// 非数字后缀及之后的内容忽略。
+fn parse_ytdlp_version_parts(version: &str) -> Vec<u64> {
+    version
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .map_while(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
+/// 本机版本是否低于目标版本；本机未安装或版本号不可识别时返回 true（需要安装/更新）。
+fn ytdlp_update_needed(current: Option<&str>, latest: &str) -> bool {
+    let latest_parts = parse_ytdlp_version_parts(latest);
+    if latest_parts.is_empty() {
+        return false;
+    }
+    let Some(current_parts) = current.map(parse_ytdlp_version_parts) else {
+        return true;
+    };
+    if current_parts.is_empty() {
+        return true;
+    }
+    let len = current_parts.len().max(latest_parts.len());
+    for index in 0..len {
+        let current = current_parts.get(index).copied().unwrap_or(0);
+        let latest = latest_parts.get(index).copied().unwrap_or(0);
+        if current != latest {
+            return latest > current;
+        }
+    }
+    false
+}
+
 /// yt-dlp 自动升级失败后的重试冷却：启动阶段多个入口（设置页/添加源/扫描）都会调用
 /// `ensure_ytdlp_available`，失败后 1 小时内不再重试，避免反复触发一次最长 3 分钟的下载。
 const YTDLP_UPGRADE_RETRY_COOLDOWN: Duration = Duration::from_secs(60 * 60);
@@ -9970,6 +10090,10 @@ fn set_ytdlp_upgrade_cooldown() {
         .unwrap_or(0)
         + YTDLP_UPGRADE_RETRY_COOLDOWN.as_secs() as i64;
     YTDLP_UPGRADE_COOLDOWN_UNTIL.store(until, Ordering::Relaxed);
+}
+
+fn clear_ytdlp_upgrade_cooldown() {
+    YTDLP_UPGRADE_COOLDOWN_UNTIL.store(0, Ordering::Relaxed);
 }
 
 pub(crate) async fn ensure_ytdlp_available() -> Result<()> {
@@ -10233,6 +10357,87 @@ fn ytdlp_release_fallback_base(release_base: &str) -> Option<&'static str> {
     (normalized != YTDLP_OFFICIAL_RELEASE_BASE_URL).then_some(YTDLP_OFFICIAL_RELEASE_BASE_URL)
 }
 
+/// 指定版本的 yt-dlp GitHub 官方发布资产基址（手动更新按检查到的版本精确下载）。
+fn ytdlp_official_release_base_for_version(version: &str) -> String {
+    format!(
+        "{YTDLP_GITHUB_RELEASE_DOWNLOAD_BASE_URL}/{}",
+        version.trim().trim_start_matches('v')
+    )
+}
+
+/// 从 GitHub Release 接口响应中解析最新版本号。
+fn parse_latest_ytdlp_release_version(body: &str) -> Result<String> {
+    let value: serde_json::Value = serde_json::from_str(body).context("解析 yt-dlp GitHub Release 响应失败")?;
+    let tag = value
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| anyhow!("yt-dlp GitHub Release 响应缺少 tag_name"))?;
+    let version = tag.trim_start_matches('v').to_string();
+    if parse_ytdlp_version_parts(&version).is_empty() {
+        bail!("yt-dlp GitHub Release 版本号无法识别：{tag}");
+    }
+    Ok(version)
+}
+
+/// 请求 yt-dlp 的 GitHub 仓库最新 Release 版本号。
+async fn fetch_latest_ytdlp_release_version() -> Result<String> {
+    let configured_proxy = configured_external_proxy();
+    let proxy = if configured_proxy.trim().is_empty() {
+        None
+    } else {
+        Some(configured_proxy.trim().to_string())
+    };
+    let attempts: Vec<bool> = if proxy.is_some() {
+        vec![true, false]
+    } else {
+        vec![false, false]
+    };
+    let mut last_error = None;
+    for (index, use_proxy) in attempts.iter().copied().enumerate() {
+        if index > 0 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let client = match build_ytdlp_http_client(use_proxy, proxy.as_deref(), YTDLP_RELEASE_CHECK_TIMEOUT) {
+            Ok(client) => client,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        let response = match client
+            .get(YTDLP_GITHUB_LATEST_RELEASE_API)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = Some(anyhow!(
+                    "请求 yt-dlp 最新版本失败（{}）：{error}",
+                    if use_proxy { "代理" } else { "直连" }
+                ));
+                continue;
+            }
+        };
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let snippet: String = body.trim().chars().take(200).collect();
+            last_error = Some(anyhow!("yt-dlp 最新版本接口返回 HTTP {}：{snippet}", status.as_u16()));
+            continue;
+        }
+        match parse_latest_ytdlp_release_version(&body) {
+            Ok(version) => return Ok(version),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let error = last_error.unwrap_or_else(|| anyhow!("检查 yt-dlp 最新版本失败：没有可用的请求方式"));
+    warn!(error = %format!("{error:#}"), "检查 yt-dlp 最新版本失败");
+    Err(error)
+}
+
 /// 解析 yt-dlp 下载超时环境变量；未配置、非法或非正数时返回 None（由调用方回落默认值）。
 fn parse_ytdlp_download_timeout_secs(raw: Option<&str>) -> Option<u64> {
     let value = raw?.trim();
@@ -10460,7 +10665,31 @@ async fn download_and_install_ytdlp(
     binary_path: &Path,
     old_version: Option<&str>,
 ) -> Result<()> {
-    download_and_install_ytdlp_impl(package, binary_path, old_version, true).await
+    download_and_install_ytdlp_impl(package, binary_path, old_version, true, None).await
+}
+
+/// 按指定版本基址下载并安装 yt-dlp（手动更新用，不回退镜像/其他版本）。
+async fn download_and_install_ytdlp_from_base(
+    package: YtDlpPackage,
+    binary_path: &Path,
+    old_version: Option<&str>,
+    release_base: &str,
+) -> Result<()> {
+    download_and_install_ytdlp_impl(package, binary_path, old_version, true, Some(release_base)).await
+}
+
+fn build_ytdlp_http_client(use_proxy: bool, proxy: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout)
+        .user_agent(concat!("bili-sync-up/", env!("CARGO_PKG_VERSION")));
+    if use_proxy {
+        if let Some(proxy) = proxy {
+            builder = builder
+                .proxy(reqwest::Proxy::all(proxy).with_context(|| format!("解析 yt-dlp 下载代理失败：{proxy}"))?);
+        }
+    }
+    builder.build().context("创建 yt-dlp 下载客户端失败")
 }
 
 /// `allow_alternate` 为 false 时不再尝试另一套 libc 构建，避免 musl↔glibc 互相递归。
@@ -10469,6 +10698,7 @@ async fn download_and_install_ytdlp_impl(
     binary_path: &Path,
     old_version: Option<&str>,
     allow_alternate: bool,
+    release_base_override: Option<&str>,
 ) -> Result<()> {
     let parent = binary_path
         .parent()
@@ -10477,11 +10707,15 @@ async fn download_and_install_ytdlp_impl(
         .await
         .with_context(|| format!("创建 yt-dlp 安装目录失败：{}", parent.display()))?;
 
-    let release_base = ytdlp_release_base_url();
+    let release_base = release_base_override
+        .map(str::to_string)
+        .unwrap_or_else(ytdlp_release_base_url);
     let asset_url = format!("{release_base}/{}", package.asset_name);
     let mut release_bases = vec![release_base.clone()];
-    if let Some(fallback) = ytdlp_release_fallback_base(&release_base) {
-        release_bases.push(fallback.to_string());
+    if release_base_override.is_none() {
+        if let Some(fallback) = ytdlp_release_fallback_base(&release_base) {
+            release_bases.push(fallback.to_string());
+        }
     }
     let manual_hint = format!(
         "若持续失败，可设置 {} 指向含同名资产与 SHA2-256SUMS 的镜像目录，或把 yt-dlp 手动放到 {}，或设置 BILI_SYNC_YTDLP_PATH 指向任意位置的可执行文件",
@@ -10506,19 +10740,7 @@ async fn download_and_install_ytdlp_impl(
     } else {
         Some(configured_proxy.trim().to_string())
     };
-    let build_client = |use_proxy: bool| -> Result<reqwest::Client> {
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(ytdlp_download_timeout())
-            .user_agent(concat!("bili-sync-up/", env!("CARGO_PKG_VERSION")));
-        if use_proxy {
-            if let Some(proxy) = proxy.as_deref() {
-                builder = builder
-                    .proxy(reqwest::Proxy::all(proxy).with_context(|| format!("解析 yt-dlp 下载代理失败：{proxy}"))?);
-            }
-        }
-        builder.build().context("创建 yt-dlp 下载客户端失败")
-    };
+    let download_timeout = ytdlp_download_timeout();
     // 最多尝试 3 次（首次 + 2 次重试）；配置了代理时按「代理 → 直连 → 代理」交替，
     // 未配置代理则直连重试。已下载的字节保留在 `.download` 里，重试时自动 Range 续传。
     let attempts: Vec<bool> = if proxy.is_some() {
@@ -10532,7 +10754,9 @@ async fn download_and_install_ytdlp_impl(
     for (base_index, base) in release_bases.iter().enumerate() {
         let asset_url = format!("{base}/{}", package.asset_name);
         let checksums_url = format!("{base}/SHA2-256SUMS");
-        if base_index > 0 {
+        if release_base_override.is_some() {
+            info!(base = %base, "yt-dlp 手动更新使用 GitHub 官方版本地址");
+        } else if base_index > 0 {
             warn!(
                 url = %asset_url,
                 "yt-dlp 镜像下载失败，回退 GitHub 官方地址重试"
@@ -10555,7 +10779,7 @@ async fn download_and_install_ytdlp_impl(
                 );
                 tokio::time::sleep(backoff).await;
             }
-            let client = build_client(use_proxy)?;
+            let client = build_ytdlp_http_client(use_proxy, proxy.as_deref(), download_timeout)?;
             let fetched = async {
                 let checksums = client
                     .get(checksums_url.as_str())
@@ -10625,6 +10849,7 @@ async fn download_and_install_ytdlp_impl(
                             binary_path,
                             old_version,
                             false,
+                            release_base_override,
                         ))
                         .await
                         .with_context(|| {
@@ -14563,6 +14788,47 @@ mod tests {
                 "yt-dlp_linux"
             ),
             "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+        );
+    }
+
+    #[test]
+    fn ytdlp_update_compares_version_segments() {
+        assert!(super::ytdlp_update_needed(Some("2026.11.23"), "2026.12.12"));
+        assert!(!super::ytdlp_update_needed(Some("2026.12.12"), "2026.12.12"));
+        assert!(!super::ytdlp_update_needed(Some("2026.12.12.1"), "2026.12.12"));
+        assert!(super::ytdlp_update_needed(None, "2026.12.12"));
+        assert!(super::ytdlp_update_needed(Some("dev"), "2026.12.12"));
+        assert!(!super::ytdlp_update_needed(Some("2026.12.12"), "v2026.12.12"));
+    }
+
+    #[test]
+    fn parses_latest_ytdlp_release_tag() {
+        assert_eq!(
+            super::parse_latest_ytdlp_release_version(r#"{"tag_name":"v2026.12.12"}"#).unwrap(),
+            "2026.12.12"
+        );
+        assert_eq!(
+            super::parse_latest_ytdlp_release_version(r#"{"tag_name":"2026.12.12"}"#).unwrap(),
+            "2026.12.12"
+        );
+        assert!(super::parse_latest_ytdlp_release_version(r#"{"tag_name":""}"#).is_err());
+        assert!(super::parse_latest_ytdlp_release_version(r#"{"tag_name":"not-a-version"}"#).is_err());
+        assert!(super::parse_latest_ytdlp_release_version(r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn ytdlp_manual_update_uses_versioned_github_base() {
+        assert_eq!(
+            super::ytdlp_official_release_base_for_version("v2026.12.12"),
+            "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12"
+        );
+        assert_eq!(
+            format!(
+                "{}/{}",
+                super::ytdlp_official_release_base_for_version("2026.12.12"),
+                "SHA2-256SUMS"
+            ),
+            "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/SHA2-256SUMS"
         );
     }
 

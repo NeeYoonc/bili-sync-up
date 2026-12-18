@@ -187,7 +187,7 @@ use crate::youtube::{
     get_youtube_channel_playlists, get_youtube_my_playlists, get_youtube_queue_status, get_youtube_source_videos,
     get_youtube_sources, get_youtube_videos, import_youtube_cookie_file, retry_douyin_video,
     retry_youtube_video_checked, search_youtube, update_douyin_source, update_douyin_source_enabled,
-    update_youtube_source_checked, update_youtube_source_enabled_checked, youtube_status,
+    update_youtube_source_checked, update_youtube_source_enabled_checked, update_ytdlp, youtube_status,
 };
 // CONFIG导入已移除 - 现在使用动态配置
 
@@ -350,6 +350,7 @@ pub async fn http_server(_database_connection: Arc<DatabaseConnection>) -> Resul
         .route("/api/auth/clear-credential", post(clear_credential))
         // YouTube 登录状态导入与来源适配（yt-dlp 只解析来源/直链，媒体走项目统一下载器）
         .route("/api/youtube/status", get(youtube_status))
+        .route("/api/youtube/ytdlp/update", post(update_ytdlp))
         .route(
             "/api/youtube/cookies",
             post(import_youtube_cookie_file).delete(clear_youtube_credentials),

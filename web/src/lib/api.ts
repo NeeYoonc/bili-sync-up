@@ -61,6 +61,7 @@ import type {
 	CredentialClearResponse,
 	YouTubeStatusResponse,
 	YouTubeSessionCheck,
+	YtDlpUpdateResponse,
 	DouyinStatusResponse,
 	TikTokSecUidStatusResponse,
 	TikTokStatusResponse,
@@ -264,6 +265,11 @@ class ApiClient {
 	/** 联网验证一次 YouTube 登录状态（不会删除已保存的凭证）。 */
 	async checkYouTubeSession(): Promise<ApiResponse<YouTubeSessionCheck>> {
 		return this.post<YouTubeSessionCheck>('/youtube/session-check', {});
+	}
+
+	/** 从 yt-dlp 的 GitHub 仓库检查最新版本，有更新时下载并替换本机 yt-dlp。 */
+	async updateYtDlp(): Promise<ApiResponse<YtDlpUpdateResponse>> {
+		return this.post<YtDlpUpdateResponse>('/youtube/ytdlp/update', {});
 	}
 
 	async searchYouTube(params: YouTubeSearchRequest): Promise<ApiResponse<YouTubeSearchResponse>> {
@@ -1507,6 +1513,9 @@ export const api = {
 
 	/** 联网验证一次 YouTube 登录状态（不会删除已保存的凭证）。 */
 	checkYouTubeSession: () => apiClient.checkYouTubeSession(),
+
+	/** 检查并从 yt-dlp 的 GitHub 仓库更新本机 yt-dlp。 */
+	updateYtDlp: () => apiClient.updateYtDlp(),
 
 	getYouTubeSources: () => apiClient.getYouTubeSources(),
 	createYouTubeSource: (request: CreateYouTubeSourceRequest) =>
