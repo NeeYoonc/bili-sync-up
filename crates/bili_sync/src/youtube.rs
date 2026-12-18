@@ -1103,7 +1103,12 @@ async fn probe_youtube_subscription_channels() -> std::result::Result<serde_json
         }
     }
     let initial_data = extract_youtube_initial_data(&html).ok_or_else(|| {
-        YoutubeSessionError::Unclear(anyhow!("YouTube 已订阅频道页面缺少频道数据，请重新传输登录状态后重试"))
+        // 页面拿到了却没有 ytInitialData，最常见的是 YouTube 改版/要求 JS 渲染，或者
+        // 这次响应不是「已订阅频道」页。不能据此断定 Cookie 失效（否则导入验证会回滚并删掉
+        // 刚导入的凭证），归到「不确定」里保留凭证，让下载/扫描链路按实际结果报错。
+        YoutubeSessionError::Unclear(anyhow!(
+            "YouTube 已订阅频道页面缺少频道数据（YouTube 页面可能已改版或该响应不是已订阅频道页），无法确认登录状态，已保留凭证"
+        ))
     })?;
     if let Some(merged) = renewed {
         // 续约只允许「补齐/替换」Cookie，绝不允许把会话字段弄没：一旦合并结果里
@@ -1181,8 +1186,14 @@ enum YoutubeLoginVerdict {
 /// 一律判为不确定，由调用方保留现有凭证 —— 判错成「已退出」的代价是删掉用户还能
 /// 用的登录状态，比漏判一次严重得多。
 fn youtube_login_verdict(final_url: &str, status: reqwest::StatusCode, html: &str) -> YoutubeLoginVerdict {
+    // 被重定向到 Google 登录页只说明「这次请求没带上有效会话」，并不一定是 Cookie 过期：
+    // 代理出口被判可疑、Google 要求重新验证、cookies.txt 没包含 Google 域会话 Cookie
+    // 都会走到这里。以前直接判成「已退出」，导入验证就会回滚并删掉刚导入的凭证，
+    // 守护任务还会反复提示「登录状态失效」。现在统一按「不确定」处理，由调用方保留凭证。
     if final_url.contains("accounts.google.com") || final_url.contains("ServiceLogin") {
-        return YoutubeLoginVerdict::LoggedOut;
+        return YoutubeLoginVerdict::Unclear(
+            "请求被重定向到 Google 登录页（Cookie 可能不完整或已失效，也可能是代理出口被要求重新验证）",
+        );
     }
     if html.contains("\"LOGGED_IN\":true") || html.contains("\"loggedIn\":true") {
         return YoutubeLoginVerdict::LoggedIn;
@@ -1197,7 +1208,7 @@ fn youtube_login_verdict(final_url: &str, status: reqwest::StatusCode, html: &st
         return YoutubeLoginVerdict::Unclear("页面返回非 2xx");
     }
     if html.contains("accounts.google.com/ServiceLogin") {
-        return YoutubeLoginVerdict::LoggedOut;
+        return YoutubeLoginVerdict::Unclear("页面里出现 Google 登录入口（Cookie 可能不完整或已失效）");
     }
     if html.contains("\"LOGGED_IN\":false") || html.contains("\"loggedIn\":false") {
         return YoutubeLoginVerdict::LoggedOut;
@@ -1319,6 +1330,12 @@ fn extract_youtube_initial_data(html: &str) -> Option<serde_json::Value> {
             continue;
         };
         let remainder = &html[marker_start + marker.len()..];
+        // 新版 YouTube 把 ytInitialData 放在 `var ytInitialData = '{\"contents\":...}';`
+        // 这样的单引号转义 JSON 字符串里，里面全是 \" 转义，`first_json_object` 直接
+        // 截断会得到非法 JSON；所以先看等号后面是不是引号开头的 JS 字符串。
+        if let Some(value) = extract_escaped_youtube_initial_data(remainder) {
+            return Some(value);
+        }
         let Some(json_start) = remainder.find('{') else {
             continue;
         };
@@ -1330,6 +1347,63 @@ fn extract_youtube_initial_data(html: &str) -> Option<serde_json::Value> {
         }
     }
     None
+}
+
+/// 解析 `ytInitialData = '{...转义后的 JSON...}';` 这种「JSON 字符串包着 JSON 对象」的写法。
+fn extract_escaped_youtube_initial_data(remainder: &str) -> Option<serde_json::Value> {
+    let trimmed = remainder.trim_start();
+    let quote = trimmed.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let body = trimmed;
+    let mut escaped = false;
+    let mut end = None;
+    for (offset, character) in body.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            c if c == quote => {
+                end = Some(offset);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let end = end?;
+    let raw = &body[quote.len_utf8()..end];
+    let inner = if quote == '\'' {
+        // 单引号 JS 字符串：`\'`→`'`、`\"`→`"`、`\\`→`\`；其他转义（`\n`、`\uXXXX`）
+        // 原样保留给 JSON 解析器。结果就是合法的 JSON 文本，直接解析。
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(character) = chars.next() {
+            if character == '\\' {
+                match chars.next() {
+                    Some('\'') => out.push('\''),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(character);
+            }
+        }
+        out
+    } else {
+        // 双引号 JS 字符串：里面是一整段 JSON 文本，需要先按 JSON 字符串解码。
+        let quoted = format!("\"{raw}\"");
+        let mut de = serde_json::Deserializer::from_str(&quoted);
+        <String as serde::Deserialize>::deserialize(&mut de).ok()?
+    };
+    serde_json::from_str(&inner).ok()
 }
 
 fn first_json_object(input: &str) -> Option<&str> {
@@ -1477,23 +1551,49 @@ pub async fn import_youtube_cookie_file(
         }
         return Err(ApiError::from(error));
     }
-    if let Err(error) = validate_youtube_login_cookie().await {
-        // 完整 cause 链只写日志，方便用户贴日志时区分「代理不通」和「Cookie 失效」。
-        warn!(error = ?error, "YouTube cookies.txt 验证失败，已回滚导入前凭证");
-        match previous {
-            Some(previous) => {
-                if let Err(restore) = set_youtube_cookies(&previous).await {
-                    warn!(error = %restore, "恢复导入前的 YouTube 登录凭证失败");
-                } else {
-                    info!("新导入的 YouTube 凭证验证失败，已回滚到导入前的登录状态");
+    let validation = validate_youtube_login_cookie().await;
+    if let Err(LoginCookieValidationError::Unclear(error)) = &validation {
+        // 把「不确定」也记成最近一次检查结果，设置页的「联网验证」能看到原因，
+        // 不再只有后台日志里才有。
+        record_youtube_session_check(
+            YoutubeSessionState::Unclear,
+            format!("导入后的联网验证不确定（凭证已保留）：{error:#}"),
+        );
+    }
+    match validation {
+        Ok(()) => {}
+        Err(LoginCookieValidationError::DefinitelyExpired(error)) => {
+            // 只有明确的「已退出」证据才回滚/清理凭证；完整 cause 链写日志。
+            warn!(error = ?error, "YouTube cookies.txt 验证失败，已回滚导入前凭证");
+            match previous {
+                Some(previous) => {
+                    if let Err(restore) = set_youtube_cookies(&previous).await {
+                        warn!(error = %restore, "恢复导入前的 YouTube 登录凭证失败");
+                    } else {
+                        info!("新导入的 YouTube 凭证验证失败，已回滚到导入前的登录状态");
+                    }
                 }
+                None => clear_youtube_login_state("新导入的凭证验证失败，且没有可回滚的旧凭证").await,
             }
-            None => clear_youtube_login_state("新导入的凭证验证失败，且没有可回滚的旧凭证").await,
+            return Err(ApiError::bad_request(youtube_cookie_import_failure_message(
+                &error,
+                &youtube_cookie_diagnostic(&request.cookies),
+            )));
         }
-        return Err(ApiError::bad_request(youtube_cookie_import_failure_message(
-            &error,
-            &youtube_cookie_diagnostic(&request.cookies),
-        )));
+        Err(LoginCookieValidationError::Unclear(error)) => {
+            // 页面被重定向到 Google 登录页、同意条款页、风控页，或页面结构变了：
+            // 无法确认 Cookie 是否有效。以前这里一律当失败回滚并删凭证，用户导入
+            // 三次都失败还被告知「重新传输登录状态」。现在保留刚导入的凭证并提示
+            // 去「联网验证」看实际状态。
+            warn!(error = ?error, "YouTube cookies.txt 验证结果不确定，已保留新导入的凭证");
+            return Ok(ApiResponse::ok(YouTubeLoginResponse {
+                logged_in: true,
+                message: format!(
+                    "已导入 YouTube cookies.txt，但这次联网验证结果不确定：{error:#}。凭证已保留，请到设置页点「联网验证」确认登录状态；若之后下载/扫描提示需要登录，再重新导出 cookies.txt（{}）",
+                    youtube_cookie_diagnostic(&request.cookies)
+                ),
+            }));
+        }
     }
 
     Ok(ApiResponse::ok(YouTubeLoginResponse {
@@ -11073,7 +11173,7 @@ async fn guard_external_login_states() -> Result<()> {
                 // 续约根本没发生。
                 warn!(
                     error = %error,
-                    "YouTube 登录状态检查结果不确定（代理/网络/风控），本次未续约也未清理会话，保留现有凭证。请确认外源代理（proxy/youtube_proxy）可用"
+                    "YouTube 登录状态检查结果不确定（代理/网络/风控/页面改版/Google 登录重定向），本次未续约也未清理会话，保留现有凭证。若之前 Cookie 导入时提示过「验证结果不确定」，请先在设置页点「联网验证」确认登录状态；仍不确定就重新导出 cookies.txt（确认包含 google.com 域会话 Cookie）"
                 );
                 record_youtube_session_check(
                     YoutubeSessionState::Unclear,
@@ -11264,14 +11364,25 @@ async fn remove_empty_parent_directories(mut current: Option<&Path>, stop_at: &P
     removed
 }
 
-async fn validate_youtube_login_cookie() -> Result<()> {
+enum LoginCookieValidationError {
+    /// 有明确证据表明会话已退出（例如页面明确带 LOGGED_IN:false）。
+    DefinitelyExpired(anyhow::Error),
+    /// 无法确认：网络/代理/风控/同意条款页/页面改版/登录重定向等。
+    Unclear(anyhow::Error),
+}
+
+async fn validate_youtube_login_cookie() -> std::result::Result<(), LoginCookieValidationError> {
     // 不再仅依据 yt-dlp 输出中的 `Found YouTube account cookies` 判断登录。
     // 该提示只说明文件里存在账号 Cookie 名称，过期或不完整的会话也可能出现。
     // 真实访问账号专属的“已订阅频道”页面，才能确认 Cookie 当前确实可用。
-    tokio::time::timeout(LOGIN_TIMEOUT, load_youtube_subscription_channels())
-        .await
-        .map_err(|_| anyhow!("验证 YouTube 账号登录状态超时"))??;
-    Ok(())
+    match tokio::time::timeout(LOGIN_TIMEOUT, probe_youtube_subscription_channels()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(YoutubeSessionError::Expired(error))) => Err(LoginCookieValidationError::DefinitelyExpired(error)),
+        Ok(Err(YoutubeSessionError::Unclear(error))) => Err(LoginCookieValidationError::Unclear(error)),
+        Err(_) => Err(LoginCookieValidationError::Unclear(anyhow!(
+            "验证 YouTube 账号登录状态超时（代理过慢或不可用）"
+        ))),
+    }
 }
 
 fn append_cookies(command: &mut Command) {
@@ -12999,7 +13110,7 @@ mod tests {
                 reqwest::StatusCode::OK,
                 r#"{"LOGGED_IN":false,"signInUrl":"https://accounts.google.com/ServiceLogin"}"#
             ),
-            YoutubeLoginVerdict::LoggedOut
+            YoutubeLoginVerdict::Unclear("页面里出现 Google 登录入口（Cookie 可能不完整或已失效）")
         );
         assert_eq!(
             youtube_login_verdict(
@@ -13053,14 +13164,39 @@ mod tests {
 
     #[test]
     fn youtube_login_verdict_detects_login_redirect() {
-        assert_eq!(
+        // 登录重定向不再等同于「Cookie 已失效」：可能是代理出口被要求重新验证或 Cookie 不完整，
+        // 判成不确定，让调用方保留凭证。
+        assert!(matches!(
+            youtube_login_verdict(
+                "https://accounts.google.com/v3/signin/identifier?continue=https://www.youtube.com/feed/channels",
+                reqwest::StatusCode::OK,
+                "<html></html>"
+            ),
+            YoutubeLoginVerdict::Unclear(_)
+        ));
+        assert!(matches!(
             youtube_login_verdict(
                 "https://accounts.google.com/ServiceLogin?continue=https://www.youtube.com/feed/channels",
                 reqwest::StatusCode::OK,
                 "<html></html>"
             ),
-            YoutubeLoginVerdict::LoggedOut
-        );
+            YoutubeLoginVerdict::Unclear(_)
+        ));
+    }
+
+    #[test]
+    fn extracts_escaped_youtube_initial_data() {
+        let data = serde_json::json!({ "contents": { "items": [] }, "note": "it's ok" });
+        let inner = data.to_string();
+        let js_escaped = inner.replace('\\', "\\\\").replace('\'', "\\'");
+        let html = format!("<script>var ytInitialData = '{js_escaped}';</script>");
+        let parsed = extract_youtube_initial_data(&html).expect("应解析转义后的 ytInitialData");
+        assert_eq!(parsed, data);
+        // 双引号 JS 字符串形式
+        let quoted = serde_json::to_string(&inner).unwrap();
+        let html2 = format!("<script>var ytInitialData = {quoted};</script>");
+        let parsed2 = extract_youtube_initial_data(&html2).expect("应解析双引号转义的 ytInitialData");
+        assert_eq!(parsed2, data);
     }
 
     #[test]
