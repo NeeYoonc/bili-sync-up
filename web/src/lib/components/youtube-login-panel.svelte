@@ -26,6 +26,7 @@
 	let importing = false;
 	let verifying = false;
 	let clearing = false;
+	let updatingYtdlp = false;
 	let confirmClearOpen = false;
 	let loginCollapsed = false;
 
@@ -103,6 +104,21 @@
 		}
 	}
 
+	async function updateYtDlp() {
+		updatingYtdlp = true;
+		try {
+			const result = (await api.updateYtDlp()).data;
+			toast.success(result.message);
+			await refresh();
+		} catch (error) {
+			toast.error('更新 yt-dlp 失败', {
+				description: error instanceof Error ? error.message : String(error)
+			});
+		} finally {
+			updatingYtdlp = false;
+		}
+	}
+
 	onMount(refresh);
 </script>
 
@@ -160,6 +176,20 @@
 							</Badge>
 						{/if}
 					{/if}
+
+					<Button
+						variant="outline"
+						size="sm"
+						onclick={updateYtDlp}
+						disabled={updatingYtdlp}
+						title="从 yt-dlp 的 GitHub 仓库检查最新版本；有新版本时自动下载并校验替换本机 yt-dlp"
+					>
+						{#if updatingYtdlp}
+							<LoaderCircle class="mr-1 h-4 w-4 animate-spin" />更新中
+						{:else}
+							<RefreshCw class="mr-1 h-4 w-4" />更新 yt-dlp
+						{/if}
+					</Button>
 
 					<a
 						class="bg-primary text-primary-foreground hover:bg-primary/90 inline-flex h-9 items-center rounded-md px-3 text-sm font-medium"

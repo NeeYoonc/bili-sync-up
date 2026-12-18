@@ -121,6 +121,15 @@ export interface YouTubeStatusResponse {
 	cookie_path: string;
 }
 
+export interface YtDlpUpdateResponse {
+	/** 本次是否真的下载并替换了 yt-dlp */
+	updated: boolean;
+	previous_version?: string | null;
+	current_version?: string | null;
+	latest_version: string;
+	message: string;
+}
+
 export interface YouTubeSessionCheck {
 	/** valid：探测确实登录成功；expired：确实返回未登录；unclear：代理/风控/超时等无法判断 */
 	state: 'valid' | 'expired' | 'unclear';
