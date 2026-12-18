@@ -1,3 +1,4 @@
+use sea_orm::Statement;
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]
@@ -6,105 +7,79 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let db = manager.get_connection();
-
-        // 检查 latest_row_at 列是否存在
-        let has_latest_row_at = match db
-            .execute_unprepared("SELECT COUNT(*) FROM pragma_table_info('favorite') WHERE name = 'latest_row_at'")
-            .await
-        {
-            Ok(_result) => {
-                // 这里我们假设如果查询成功，列就存在
-                // 实际上SQLite的pragma_table_info会返回列信息
-                true
-            }
-            Err(_) => false,
-        };
-
-        // SQLite 不支持直接修改列类型，需要重建表
-        // 1. 创建临时表（包含latest_row_at列）
-        if has_latest_row_at {
-            db.execute_unprepared(
-                "CREATE TABLE favorite_temp (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    f_id BIGINT UNIQUE NOT NULL,
-                    name TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
-                    latest_row_at TIMESTAMP DEFAULT '1970-01-01 00:00:00' NOT NULL
-                )",
-            )
-            .await?;
-
-            // 2. 复制数据（包括latest_row_at）
-            db.execute_unprepared(
-                "INSERT INTO favorite_temp (id, f_id, name, path, created_at, latest_row_at) 
-                 SELECT id, f_id, name, path, created_at, latest_row_at FROM favorite",
-            )
-            .await?;
-        } else {
-            // 如果没有latest_row_at列，创建不包含该列的临时表
-            db.execute_unprepared(
-                "CREATE TABLE favorite_temp (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    f_id BIGINT UNIQUE NOT NULL,
-                    name TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
-                    latest_row_at TIMESTAMP DEFAULT '1970-01-01 00:00:00' NOT NULL
-                )",
-            )
-            .await?;
-
-            // 2. 复制数据（不包括latest_row_at，会使用默认值）
-            db.execute_unprepared(
-                "INSERT INTO favorite_temp (id, f_id, name, path, created_at) 
-                 SELECT id, f_id, name, path, created_at FROM favorite",
-            )
-            .await?;
-        }
-
-        // 3. 删除原表
-        db.execute_unprepared("DROP TABLE favorite").await?;
-
-        // 4. 重命名临时表
-        db.execute_unprepared("ALTER TABLE favorite_temp RENAME TO favorite")
-            .await?;
-
-        Ok(())
+        // 重建 favorite 修正 f_id 类型时，保留上游 v2.x/旧版本已经存在的列：
+        // 原实现只复制 id/f_id/name/path/created_at/latest_row_at，上游库里已有的
+        // enabled（启用状态）与 filter_option（画质/编码筛选）会被静默丢掉，
+        // 后续迁移只会补回默认值/空列，用户源配置就丢了。
+        rebuild_favorite(manager, "BIGINT").await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let db = manager.get_connection();
-
-        // 回滚：将 BIGINT 改回 INTEGER，但保留 latest_row_at 列
-        // 1. 创建临时表（使用原来的f_id类型，但保留latest_row_at）
-        db.execute_unprepared(
-            "CREATE TABLE favorite_temp (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                f_id INTEGER UNIQUE NOT NULL,
-                name TEXT NOT NULL,
-                path TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
-                latest_row_at TIMESTAMP DEFAULT '1970-01-01 00:00:00' NOT NULL
-            )",
-        )
-        .await?;
-
-        // 2. 复制数据（可能会截断大的ID）
-        db.execute_unprepared(
-            "INSERT INTO favorite_temp (id, f_id, name, path, created_at, latest_row_at) 
-             SELECT id, f_id, name, path, created_at, latest_row_at FROM favorite",
-        )
-        .await?;
-
-        // 3. 删除原表
-        db.execute_unprepared("DROP TABLE favorite").await?;
-
-        // 4. 重命名临时表
-        db.execute_unprepared("ALTER TABLE favorite_temp RENAME TO favorite")
-            .await?;
-
-        Ok(())
+        // 回滚：将 BIGINT 改回 INTEGER，同时保留已存在的 enabled / filter_option。
+        rebuild_favorite(manager, "INTEGER").await
     }
+}
+
+async fn rebuild_favorite(manager: &SchemaManager<'_>, f_id_type: &str) -> Result<(), DbErr> {
+    let db = manager.get_connection();
+
+    let has_latest_row_at = table_has_column(manager, "favorite", "latest_row_at").await?;
+    let has_enabled = table_has_column(manager, "favorite", "enabled").await?;
+    let has_filter_option = table_has_column(manager, "favorite", "filter_option").await?;
+
+    // SQLite 不支持直接修改列类型，需要重建表。
+    let create_sql = format!(
+        "CREATE TABLE favorite_temp (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            f_id {f_id_type} UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+            latest_row_at TIMESTAMP DEFAULT '1970-01-01 00:00:00' NOT NULL,
+            enabled BOOLEAN NOT NULL DEFAULT 1,
+            filter_option JSON NULL
+        )"
+    );
+    db.execute_unprepared(&create_sql).await?;
+
+    let mut insert_columns = vec!["id", "f_id", "name", "path", "created_at"];
+    let mut select_columns = vec!["id", "f_id", "name", "path", "created_at"];
+    if has_latest_row_at {
+        insert_columns.push("latest_row_at");
+        select_columns.push("latest_row_at");
+    }
+    if has_enabled {
+        insert_columns.push("enabled");
+        select_columns.push("enabled");
+    }
+    if has_filter_option {
+        insert_columns.push("filter_option");
+        select_columns.push("filter_option");
+    }
+    let copy_sql = format!(
+        "INSERT INTO favorite_temp ({}) SELECT {} FROM favorite",
+        insert_columns.join(", "),
+        select_columns.join(", ")
+    );
+    db.execute_unprepared(&copy_sql).await?;
+
+    db.execute_unprepared("DROP TABLE favorite").await?;
+    db.execute_unprepared("ALTER TABLE favorite_temp RENAME TO favorite")
+        .await?;
+
+    Ok(())
+}
+
+async fn table_has_column(manager: &SchemaManager<'_>, table_name: &str, column_name: &str) -> Result<bool, DbErr> {
+    let backend = manager.get_connection().get_database_backend();
+    let sql = format!(
+        "SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name = '{}'",
+        table_name.replace('\'', "''"),
+        column_name.replace('\'', "''")
+    );
+    let result = manager
+        .get_connection()
+        .query_one(Statement::from_string(backend, sql))
+        .await?;
+    Ok(result.and_then(|row| row.try_get_by_index(0).ok()).unwrap_or(0) >= 1)
 }

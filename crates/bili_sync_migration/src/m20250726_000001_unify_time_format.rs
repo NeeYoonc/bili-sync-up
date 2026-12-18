@@ -1,3 +1,4 @@
+use sea_orm::Statement;
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]
@@ -113,20 +114,41 @@ impl MigrationTrait for Migration {
                     .col(ColumnDef::new(SubmissionNew::Enabled).boolean().not_null())
                     .col(ColumnDef::new(SubmissionNew::ScanDeletedVideos).boolean().not_null())
                     .col(ColumnDef::new(SubmissionNew::SelectedVideos).string())
+                    .col(
+                        ColumnDef::new(SubmissionNew::UseDynamicApi)
+                            .boolean()
+                            .not_null()
+                            .default(false),
+                    )
+                    .col(ColumnDef::new(SubmissionNew::FilterOption).json().null())
                     .to_owned(),
             )
             .await?;
 
-        db.execute_unprepared(
+        // 上游 v2.12 的 submission 表可能已带 use_dynamic_api / filter_option；
+        // 老库则没有。按实际列拼 INSERT，保留上游已有数据，也不假设列一定存在。
+        let submission_has_dynamic = table_has_column(manager, "submission", "use_dynamic_api").await?;
+        let submission_has_filter = table_has_column(manager, "submission", "filter_option").await?;
+        let mut submission_extra = String::new();
+        if submission_has_dynamic {
+            submission_extra.push_str(", use_dynamic_api");
+        }
+        if submission_has_filter {
+            submission_extra.push_str(", filter_option");
+        }
+        db.execute_unprepared(&format!(
             r#"
-            INSERT INTO submission_new 
+            INSERT INTO submission_new (
+                id, upper_id, upper_name, path, created_at, latest_row_at,
+                enabled, scan_deleted_videos, selected_videos{submission_extra}
+            )
             SELECT 
                 id, upper_id, upper_name, path, created_at,
                 strftime('%Y-%m-%d %H:%M:%S', latest_row_at),
-                enabled, scan_deleted_videos, selected_videos
+                enabled, scan_deleted_videos, selected_videos{submission_extra}
             FROM submission
             "#,
-        )
+        ))
         .await?;
 
         manager
@@ -157,20 +179,29 @@ impl MigrationTrait for Migration {
                     .col(ColumnDef::new(CollectionNew::LatestRowAt).string().not_null())
                     .col(ColumnDef::new(CollectionNew::Enabled).boolean().not_null())
                     .col(ColumnDef::new(CollectionNew::ScanDeletedVideos).boolean().not_null())
+                    .col(ColumnDef::new(CollectionNew::FilterOption).json().null())
                     .to_owned(),
             )
             .await?;
 
-        db.execute_unprepared(
+        let collection_extra = if table_has_column(manager, "collection", "filter_option").await? {
+            ", filter_option"
+        } else {
+            ""
+        };
+        db.execute_unprepared(&format!(
             r#"
-            INSERT INTO collection_new 
+            INSERT INTO collection_new (
+                id, s_id, m_id, name, type, path, created_at, latest_row_at,
+                enabled, scan_deleted_videos{collection_extra}
+            )
             SELECT 
                 id, s_id, m_id, name, type, path, created_at,
                 strftime('%Y-%m-%d %H:%M:%S', latest_row_at),
-                enabled, scan_deleted_videos
+                enabled, scan_deleted_videos{collection_extra}
             FROM collection
             "#,
-        )
+        ))
         .await?;
 
         manager
@@ -213,20 +244,29 @@ impl MigrationTrait for Migration {
                     .col(ColumnDef::new(FavoriteNew::LatestRowAt).string().not_null())
                     .col(ColumnDef::new(FavoriteNew::Enabled).boolean().not_null())
                     .col(ColumnDef::new(FavoriteNew::ScanDeletedVideos).boolean().not_null())
+                    .col(ColumnDef::new(FavoriteNew::FilterOption).json().null())
                     .to_owned(),
             )
             .await?;
 
-        db.execute_unprepared(
+        let favorite_extra = if table_has_column(manager, "favorite", "filter_option").await? {
+            ", filter_option"
+        } else {
+            ""
+        };
+        db.execute_unprepared(&format!(
             r#"
-            INSERT INTO favorite_new 
+            INSERT INTO favorite_new (
+                id, f_id, name, path, created_at, latest_row_at,
+                enabled, scan_deleted_videos{favorite_extra}
+            )
             SELECT 
                 id, f_id, name, path, created_at,
                 strftime('%Y-%m-%d %H:%M:%S', latest_row_at),
-                enabled, scan_deleted_videos
+                enabled, scan_deleted_videos{favorite_extra}
             FROM favorite
             "#,
-        )
+        ))
         .await?;
 
         manager
@@ -253,20 +293,28 @@ impl MigrationTrait for Migration {
                     .col(ColumnDef::new(WatchLaterNew::LatestRowAt).string().not_null())
                     .col(ColumnDef::new(WatchLaterNew::Enabled).boolean().not_null())
                     .col(ColumnDef::new(WatchLaterNew::ScanDeletedVideos).boolean().not_null())
+                    .col(ColumnDef::new(WatchLaterNew::FilterOption).json().null())
                     .to_owned(),
             )
             .await?;
 
-        db.execute_unprepared(
+        let watch_later_extra = if table_has_column(manager, "watch_later", "filter_option").await? {
+            ", filter_option"
+        } else {
+            ""
+        };
+        db.execute_unprepared(&format!(
             r#"
-            INSERT INTO watch_later_new 
+            INSERT INTO watch_later_new (
+                id, path, created_at, latest_row_at, enabled, scan_deleted_videos{watch_later_extra}
+            )
             SELECT 
                 id, path, created_at,
                 strftime('%Y-%m-%d %H:%M:%S', latest_row_at),
-                enabled, scan_deleted_videos
+                enabled, scan_deleted_videos{watch_later_extra}
             FROM watch_later
             "#,
-        )
+        ))
         .await?;
 
         manager
@@ -413,6 +461,20 @@ impl MigrationTrait for Migration {
     }
 }
 
+async fn table_has_column(manager: &SchemaManager<'_>, table_name: &str, column_name: &str) -> Result<bool, DbErr> {
+    let backend = manager.get_connection().get_database_backend();
+    let sql = format!(
+        "SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name = '{}'",
+        table_name.replace('\'', "''"),
+        column_name.replace('\'', "''")
+    );
+    let result = manager
+        .get_connection()
+        .query_one(Statement::from_string(backend, sql))
+        .await?;
+    Ok(result.and_then(|row| row.try_get_by_index(0).ok()).unwrap_or(0) >= 1)
+}
+
 // 定义表和列的枚举
 
 #[derive(Iden)]
@@ -458,6 +520,8 @@ enum SubmissionNew {
     LatestRowAt,
     Enabled,
     ScanDeletedVideos,
+    UseDynamicApi,
+    FilterOption,
     SelectedVideos,
 }
 
@@ -479,6 +543,7 @@ enum CollectionNew {
     LatestRowAt,
     Enabled,
     ScanDeletedVideos,
+    FilterOption,
 }
 
 #[derive(Iden)]
@@ -497,6 +562,7 @@ enum FavoriteNew {
     LatestRowAt,
     Enabled,
     ScanDeletedVideos,
+    FilterOption,
 }
 
 #[derive(Iden)]
@@ -513,6 +579,7 @@ enum WatchLaterNew {
     LatestRowAt,
     Enabled,
     ScanDeletedVideos,
+    FilterOption,
 }
 
 #[derive(Iden)]

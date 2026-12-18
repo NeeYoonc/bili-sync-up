@@ -157,3 +157,5 @@ jobs:
         run: mkdir -p web/build && touch web/build/index.html
       - name: cargo test
         run: cargo test --bin bili-sync-rs
+      - name: cargo test（迁移与升级兼容）
+        run: cargo test -p bili_sync_migration
