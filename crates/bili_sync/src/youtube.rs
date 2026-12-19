@@ -6566,7 +6566,67 @@ async fn extract_youtube_metadata(
             }
         }
     }
-    extract_ytdlp_metadata(url, "YouTube").await
+    match extract_ytdlp_metadata(url, "YouTube").await {
+        Ok(metadata) => Ok(metadata),
+        Err(error) => {
+            let cookies_present = youtube_cookie_file().is_some();
+            match apply_youtube_anonymous_on_error_with(url, cookies_present, || {
+                extract_youtube_metadata_without_cookies(url)
+            })
+            .await
+            {
+                Ok(Some(metadata)) => Ok(metadata),
+                Ok(None) => Err(error),
+                Err(anonymous_error) => Err(anonymous_error),
+            }
+        }
+    }
+}
+
+/// YouTube 带 Cookie 解析直接失败（例如风控墙 `Sign in to confirm you're not a bot`）时的
+/// 匿名重试：匿名解析曾经只用于「带 Cookie 解析到低画质」的画质兜底（#294/#373），
+/// 带 Cookie 直接报错时不会触发；而较新的 yt-dlp 下带 Cookie 的客户端更容易被
+/// 风控墙拦截，同一个公开视频去掉 Cookie 反而能解析（稍后再看这类私有来源只是
+/// 列表需要登录，视频本身是公开的）。匿名解析失败返回 `Ok(None)`，由调用方保留
+/// 原来带 Cookie 的错误。`fetch_anonymous` 由参数注入，方便单测不依赖真实 yt-dlp。
+async fn apply_youtube_anonymous_on_error_with<F, Fut>(
+    url: &str,
+    cookies_present: bool,
+    fetch_anonymous: F,
+) -> Result<Option<ExternalMediaMetadata>>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<ExternalMediaMetadata>> + Send,
+{
+    if !should_retry_youtube_anonymous_on_error(true, cookies_present, youtube_anonymous_already_tried(url)) {
+        return Ok(None);
+    }
+    // 原子认领：与画质兜底共用同一张认领表，每 URL 每进程只匿名解析一次。
+    if !claim_youtube_anonymous_attempt(url) {
+        return Ok(None);
+    }
+    warn!(url = %url, "YouTube 带 Cookie 解析失败，尝试去掉 Cookie 匿名解析一次");
+    match fetch_anonymous().await {
+        Ok(metadata) => {
+            cache_youtube_anonymous_formats(url, metadata.formats.clone());
+            info!(url = %url, "YouTube 带 Cookie 解析失败，匿名解析成功并改用匿名结果");
+            Ok(Some(metadata))
+        }
+        Err(error) => {
+            warn!(
+                url = %url,
+                error = %format!("{:#}", error),
+                "YouTube 匿名解析也失败，保留带 Cookie 的错误"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// 带 Cookie 解析直接失败后是否尝试匿名解析：仅 YouTube、确实带了 Cookie、且本进程
+/// 还没对同一 URL 尝试过匿名解析时触发（与画质兜底的「每 URL 一次」共用认领表）。
+fn should_retry_youtube_anonymous_on_error(is_youtube: bool, cookies_present: bool, already_tried: bool) -> bool {
+    is_youtube && cookies_present && !already_tried
 }
 
 pub(crate) async fn extract_ytdlp_metadata(url: &str, platform: &str) -> Result<ExternalMediaMetadata> {
@@ -14092,6 +14152,19 @@ mod tests {
         assert!(!super::should_retry_youtube_anonymous(true, true, 360, 720, true));
     }
 
+    /// 带 Cookie 解析直接失败（风控墙等）时也要能匿名重试：只有「YouTube + 带了 Cookie +
+    /// 本进程没试过」才触发，其他平台或本来就没带 Cookie 不触发。
+    #[test]
+    fn youtube_anonymous_retry_on_error_requires_cookies_and_first_attempt() {
+        assert!(super::should_retry_youtube_anonymous_on_error(true, true, false));
+        // 没带 Cookie（本身就是匿名解析）不重试
+        assert!(!super::should_retry_youtube_anonymous_on_error(true, false, false));
+        // 非 YouTube 不触发
+        assert!(!super::should_retry_youtube_anonymous_on_error(false, true, false));
+        // 本进程内同一 URL 已经匿名解析过，不再重复
+        assert!(!super::should_retry_youtube_anonymous_on_error(true, true, true));
+    }
+
     /// 匿名结果必须严格更高才采用，相同或更低都保留带 Cookie 的结果。
     #[test]
     fn youtube_anonymous_result_must_be_strictly_better() {
@@ -14566,6 +14639,74 @@ mod tests {
             super::youtube_anonymous_cached_formats(url).is_none(),
             "匿名失败不应写缓存"
         );
+    }
+
+    /// 带 Cookie 解析直接失败（风控墙等）时，匿名解析成功即改用匿名结果并写缓存。
+    #[tokio::test]
+    async fn youtube_anonymous_fallback_on_parse_error_uses_anonymous_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+
+        let url = "https://www.youtube.com/watch?v=anonymous-error-fallback-test";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_anonymous = Arc::clone(&calls);
+        let anonymous = sample_anonymous_metadata(vec![
+            anonymous_test_format("399", Some(2160), "av01", "none", "https"),
+            anonymous_test_format("140", None, "none", "mp4a.40.2", "https"),
+        ]);
+        let result = super::apply_youtube_anonymous_on_error_with(url, true, move || async move {
+            calls_for_anonymous.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(anonymous)
+        })
+        .await;
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1, "应匿名解析一次");
+        assert_eq!(
+            result
+                .expect("匿名解析成功应返回结果")
+                .expect("应该有匿名结果")
+                .formats
+                .len(),
+            2
+        );
+        assert!(
+            super::youtube_anonymous_cached_formats(url).is_some(),
+            "匿名解析成功应写入缓存，供后续重试复用"
+        );
+    }
+
+    /// 匿名解析也失败时返回原来的带 Cookie 错误，且同一 URL 不会再次匿名解析。
+    #[tokio::test]
+    async fn youtube_anonymous_fallback_on_parse_error_keeps_original_error_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+
+        let url = "https://www.youtube.com/watch?v=anonymous-error-fallback-fail-test";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_first = Arc::clone(&calls);
+        let error = super::apply_youtube_anonymous_on_error_with(url, true, move || {
+            let calls_for_anonymous = Arc::clone(&calls_for_first);
+            async move {
+                calls_for_anonymous.fetch_add(1, AtomicOrdering::SeqCst);
+                Err(anyhow::anyhow!("anonymous also failed"))
+            }
+        })
+        .await
+        .expect("匿名失败返回 Ok(None)");
+        assert!(error.is_none(), "匿名失败应返回 None 让调用方保留原错误");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        // 同一个 URL 已匿名试过：第二次直接返回原错误，不再发匿名请求
+        let calls_for_second = Arc::clone(&calls);
+        let error = super::apply_youtube_anonymous_on_error_with(url, true, move || {
+            let calls_for_anonymous = Arc::clone(&calls_for_second);
+            async move {
+                calls_for_anonymous.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(sample_anonymous_metadata(Vec::new()))
+            }
+        })
+        .await
+        .expect("已试过的 URL 返回 Ok(None)");
+        assert!(error.is_none(), "已匿名试过的 URL 不再发请求");
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1, "每 URL 只匿名解析一次");
     }
 
     /// 增量扫描：已有历史记录的 YouTube 频道只枚举每个标签页最近 500 条。
