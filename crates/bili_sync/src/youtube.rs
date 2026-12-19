@@ -5878,7 +5878,8 @@ async fn download_youtube_media(
         .unwrap_or_else(|| crate::config::reload_config().filter_option);
     // issue #294：YouTube 带 Cookie 时可能只解析到 HLS + 360p 混合流，可下载画质达不到
     // 用户设置的最低画质；此时去掉 Cookie 匿名再解析一次，匿名结果严格更高才采用
-    // （匿名失败继续用原结果，私有来源不匿名）。
+    // （匿名失败继续用原结果）。稍后再看/点赞/订阅只要求列表本身带 Cookie，列表里的
+    // 公开视频同样允许匿名兜底。
     metadata = apply_youtube_anonymous_quality_fallback(metadata, &video.url, source, &filter_option, platform).await;
     let title = metadata.title.clone().unwrap_or_else(|| video.title.clone());
     let uploader = metadata
@@ -6905,7 +6906,7 @@ enum AnonymousFallbackDecision {
     ReuseCached(Vec<ExternalMediaFormat>),
     /// 本 URL 还没试过匿名解析，可以发起一次。
     Fetch,
-    /// 不需要或不能匿名解析：画质已达标、私有来源、或已经试过且没有更好的缓存结果。
+    /// 不需要或不能匿名解析：画质已达标、本次没带 Cookie、或已经试过且没有更好的缓存结果。
     Skip,
 }
 
@@ -6915,18 +6916,12 @@ enum AnonymousFallbackDecision {
 /// 下载失败后重试时，直接复用上次匿名解析出的高画质格式，不再发第二次请求。
 fn plan_youtube_anonymous_fallback(
     url: &str,
-    is_private_source: bool,
     cookies_present: bool,
     filter: &FilterOption,
     platform: &str,
     cookie_height: i32,
     min_height: i32,
 ) -> AnonymousFallbackDecision {
-    // 私有来源（稍后再看/点赞/订阅）一律不匿名：连缓存都不读，避免复用其它来源解析出的
-    // 匿名结果 —— 规则是「私有来源完全不匿名、不读不写缓存」。
-    if is_private_source {
-        return AnonymousFallbackDecision::Skip;
-    }
     let already_tried = youtube_anonymous_already_tried(url);
     if let Some(cached) = youtube_anonymous_cached_formats(url) {
         let cached_height = youtube_selectable_height(&cached, filter, platform);
@@ -6935,14 +6930,7 @@ fn plan_youtube_anonymous_fallback(
         }
         return AnonymousFallbackDecision::Skip;
     }
-    if should_retry_youtube_anonymous(
-        true,
-        is_private_source,
-        cookies_present,
-        cookie_height,
-        min_height,
-        already_tried,
-    ) {
+    if should_retry_youtube_anonymous(true, cookies_present, cookie_height, min_height, already_tried) {
         AnonymousFallbackDecision::Fetch
     } else {
         AnonymousFallbackDecision::Skip
@@ -6951,23 +6939,18 @@ fn plan_youtube_anonymous_fallback(
 
 /// 是否触发 YouTube「去掉 Cookie 匿名解析」的画质兜底。
 ///
-/// 触发条件必须全部满足：YouTube 链接、来源公开（稍后再看/点赞/订阅需要登录）、本次
-/// 解析确实带了 Cookie、当前可下载画质低于用户设置的最低画质（0 表示没有可下载的
-/// 视频格式，同样算不达标）、且本进程内没有对这个 URL 试过匿名解析。
+/// 触发条件必须全部满足：YouTube 链接、本次解析确实带了 Cookie、当前可下载画质低于
+/// 用户设置的最低画质（0 表示没有可下载的视频格式，同样算不达标）、且本进程内没有对
+/// 这个 URL 试过匿名解析。来源类型不限制：稍后再看/点赞/订阅只有列表需要 Cookie，
+/// 单个公开视频不带 Cookie 也能解析；真正的私享/会员视频匿名会失败，沿用带 Cookie 结果。
 fn should_retry_youtube_anonymous(
     is_youtube: bool,
-    is_private_source: bool,
     cookies_present: bool,
     selected_height: i32,
     min_height: i32,
     already_tried: bool,
 ) -> bool {
-    is_youtube
-        && !is_private_source
-        && cookies_present
-        && min_height > 0
-        && selected_height < min_height
-        && !already_tried
+    is_youtube && cookies_present && min_height > 0 && selected_height < min_height && !already_tried
 }
 
 /// 匿名解析结果是否更好：只有高度严格更高才采用，避免两份结果来回切换。
@@ -7018,20 +7001,22 @@ async fn apply_youtube_anonymous_quality_fallback(
     filter: &FilterOption,
     platform: &str,
 ) -> ExternalMediaMetadata {
-    apply_youtube_anonymous_quality_fallback_with(metadata, url, source, filter, platform, || {
+    let cookies_present = youtube_cookie_file().is_some();
+    apply_youtube_anonymous_quality_fallback_with(metadata, url, source, filter, platform, cookies_present, || {
         extract_youtube_metadata_without_cookies(url)
     })
     .await
 }
 
 /// `apply_youtube_anonymous_quality_fallback` 的实现体；匿名解析函数由参数注入，
-/// 方便单测验证「命中缓存时不发请求」。
+/// 方便单测验证「命中缓存时不发请求」；Cookie 状态由调用方传入，避免单测依赖真实凭证。
 async fn apply_youtube_anonymous_quality_fallback_with<F, Fut>(
     mut metadata: ExternalMediaMetadata,
     url: &str,
     source: &youtube_source::Model,
     filter: &FilterOption,
     platform: &str,
+    cookies_present: bool,
     fetch_anonymous: F,
 ) -> ExternalMediaMetadata
 where
@@ -7046,16 +7031,7 @@ where
     if min_height <= 0 || cookie_height >= min_height {
         return metadata;
     }
-    let cookies_present = youtube_cookie_file().is_some();
-    match plan_youtube_anonymous_fallback(
-        url,
-        is_youtube_private_source(source),
-        cookies_present,
-        filter,
-        platform,
-        cookie_height,
-        min_height,
-    ) {
+    match plan_youtube_anonymous_fallback(url, cookies_present, filter, platform, cookie_height, min_height) {
         AnonymousFallbackDecision::ReuseCached(formats) => {
             let cached_height = youtube_selectable_height(&formats, filter, platform);
             info!(
@@ -14100,34 +14076,20 @@ mod tests {
         );
     }
 
-    /// issue #294：匿名兜底的触发条件——只有「公开来源 + 带了 Cookie + 画质不达标 +
-    /// 本进程没试过」才重试；私有来源、非 YouTube、画质已达标都不触发。
+    /// issue #294：匿名兜底的触发条件——只有「带了 Cookie + 画质不达标 + 本进程没试过」
+    /// 才重试；非 YouTube、画质已达标都不触发。
     #[test]
-    fn youtube_anonymous_fallback_only_triggers_for_low_quality_public_video() {
-        assert!(super::should_retry_youtube_anonymous(
-            true, false, true, 360, 720, false
-        ));
+    fn youtube_anonymous_fallback_only_triggers_for_low_quality_video() {
+        assert!(super::should_retry_youtube_anonymous(true, true, 360, 720, false));
         // 没有任何可下载视频流（0）同样算不达标
-        assert!(super::should_retry_youtube_anonymous(true, false, true, 0, 1080, false));
-        assert!(!super::should_retry_youtube_anonymous(
-            true, false, true, 1080, 720, false
-        ));
+        assert!(super::should_retry_youtube_anonymous(true, true, 0, 1080, false));
+        assert!(!super::should_retry_youtube_anonymous(true, true, 1080, 720, false));
         // 本次没带 Cookie（本来就是匿名解析）不重试
-        assert!(!super::should_retry_youtube_anonymous(
-            true, false, false, 360, 720, false
-        ));
-        // 稍后再看/点赞/订阅等需要登录的来源绝不匿名
-        assert!(!super::should_retry_youtube_anonymous(
-            true, true, true, 360, 720, false
-        ));
+        assert!(!super::should_retry_youtube_anonymous(true, false, 360, 720, false));
         // 非 YouTube 平台不触发
-        assert!(!super::should_retry_youtube_anonymous(
-            false, false, true, 360, 720, false
-        ));
+        assert!(!super::should_retry_youtube_anonymous(false, true, 360, 720, false));
         // 同一 URL 本进程内已经试过，不再重复
-        assert!(!super::should_retry_youtube_anonymous(
-            true, false, true, 360, 720, true
-        ));
+        assert!(!super::should_retry_youtube_anonymous(true, true, 360, 720, true));
     }
 
     /// 匿名结果必须严格更高才采用，相同或更低都保留带 Cookie 的结果。
@@ -14380,6 +14342,7 @@ mod tests {
             &source,
             &filter,
             "YouTube",
+            true,
             move || async move {
                 calls_for_fetch.fetch_add(1, AtomicOrdering::SeqCst);
                 Ok(unexpected)
@@ -14437,6 +14400,7 @@ mod tests {
             &source,
             &filter,
             "YouTube",
+            true,
             move || async move {
                 calls_for_fetch.fetch_add(1, AtomicOrdering::SeqCst);
                 Ok(unexpected)
@@ -14514,50 +14478,26 @@ mod tests {
         assert!(!cache.contains_key(url), "过期条目必须被移除");
     }
 
-    /// 私有来源（稍后再看/点赞/订阅）绝不匿名解析，也不写缓存。
+    /// 稍后再看（需要登录列列表）里的公开视频同样允许匿名画质兜底并写入缓存。
     #[tokio::test]
-    async fn youtube_anonymous_private_source_never_requests_or_caches() {
+    async fn youtube_anonymous_private_source_falls_back_and_caches() {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         use std::sync::Arc;
 
-        let url = "https://www.youtube.com/watch?v=anonymous-cache-private-test";
+        let url = "https://www.youtube.com/watch?v=anonymous-private-source-fallback-test";
         let filter = anonymous_test_filter();
-        let source = sample_external_source("liked");
-        // 同一个视频先从公开来源入过缓存：私有来源仍然不读缓存，决策必须是 Skip
-        let preseeded_url = format!("{url}-preseeded");
-        super::cache_youtube_anonymous_formats(
-            &preseeded_url,
-            vec![
-                anonymous_test_format("137", Some(1080), "avc1.640028", "none", "https"),
-                anonymous_test_format("140", None, "none", "mp4a.40.2", "https"),
-            ],
-        );
+        let source = sample_external_source("watch_later");
+        // 纯决策层断言：watch_later 来源不再被拦截（带 Cookie、画质不达标、未试过）。
         assert!(matches!(
-            super::plan_youtube_anonymous_fallback(&preseeded_url, true, true, &filter, "YouTube", 360, 720),
-            super::AnonymousFallbackDecision::Skip
-        ));
-        // 纯决策层断言：即使本次带了 Cookie、画质不达标，私有来源也只返回 Skip
-        assert!(matches!(
-            super::plan_youtube_anonymous_fallback(
-                url,
-                super::is_youtube_private_source(&source),
-                true,
-                &filter,
-                "YouTube",
-                360,
-                720
-            ),
-            super::AnonymousFallbackDecision::Skip
+            super::plan_youtube_anonymous_fallback(url, true, &filter, "YouTube", 0, 720),
+            super::AnonymousFallbackDecision::Fetch
         ));
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_fetch = Arc::clone(&calls);
-        let unexpected = sample_anonymous_metadata(vec![anonymous_test_format(
-            "137",
-            Some(1080),
-            "avc1.640028",
-            "none",
-            "https",
-        )]);
+        let anonymous = sample_anonymous_metadata(vec![
+            anonymous_test_format("137", Some(1080), "avc1.640028", "none", "https"),
+            anonymous_test_format("140", None, "none", "mp4a.40.2", "https"),
+        ]);
         let metadata = sample_anonymous_metadata(vec![anonymous_test_format(
             "18",
             Some(360),
@@ -14571,20 +14511,60 @@ mod tests {
             &source,
             &filter,
             "YouTube",
+            true,
             move || async move {
                 calls_for_fetch.fetch_add(1, AtomicOrdering::SeqCst);
-                Ok(unexpected)
+                Ok(anonymous)
             },
         )
         .await;
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0, "私有来源不应发匿名解析请求");
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            1,
+            "稍后再看公开视频应匿名重解析一次"
+        );
         assert!(
-            super::youtube_anonymous_cached_formats(url).is_none(),
-            "私有来源不应写匿名缓存"
+            super::youtube_anonymous_cached_formats(url).is_some(),
+            "匿名解析结果应写入缓存供下载重试复用"
         );
         assert_eq!(
             super::youtube_selectable_height(&result.formats, &filter, "YouTube"),
-            360
+            1080,
+            "应采用匿名解析到的更高画质"
+        );
+    }
+
+    /// 私享/会员视频匿名解析失败时只记 WARN，继续保留带 Cookie 的结果。
+    #[tokio::test]
+    async fn youtube_anonymous_private_source_keeps_cookie_result_on_failure() {
+        let url = "https://www.youtube.com/watch?v=anonymous-private-source-fail-test";
+        let filter = anonymous_test_filter();
+        let source = sample_external_source("watch_later");
+        let metadata = sample_anonymous_metadata(vec![anonymous_test_format(
+            "18",
+            Some(360),
+            "avc1.42001E",
+            "mp4a.40.2",
+            "https",
+        )]);
+        let result = super::apply_youtube_anonymous_quality_fallback_with(
+            metadata,
+            url,
+            &source,
+            &filter,
+            "YouTube",
+            true,
+            || async { Err(anyhow::anyhow!("private video")) },
+        )
+        .await;
+        assert_eq!(
+            super::youtube_selectable_height(&result.formats, &filter, "YouTube"),
+            360,
+            "匿名失败必须保留带 Cookie 的格式"
+        );
+        assert!(
+            super::youtube_anonymous_cached_formats(url).is_none(),
+            "匿名失败不应写缓存"
         );
     }
 
