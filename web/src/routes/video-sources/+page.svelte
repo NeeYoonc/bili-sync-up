@@ -1671,14 +1671,27 @@
 
 	$: platformSourceEntries = computeSourceEntries(platformTab);
 
-	function getSourcesForSection(sourceConfig: {
-		type: VideoSourceType;
-		youtubeSourceType?: YouTubeSource['source_type'];
-	}): VideoSource[] {
-		const sources = $videoSourceStore?.[sourceConfig.type] ?? [];
+	// 显式依赖 $videoSourceStore 的响应式派生：legacy 模式下模板里直接调函数会被编译成
+	// $.untrack(...)，函数内部读取的 $videoSourceStore 不会进入依赖；$: 语句里的依赖也只收集
+	// 顶层标识符，不会跟进函数体。因此这里在 $: 中直接读取 $videoSourceStore，
+	// 让 store 更新后各分区的 sources 列表与行内图标/徽标立即重算（#352/#363 同族坑）。
+	function filterSourcesForSection(
+		sources: VideoSource[],
+		sourceConfig: {
+			type: VideoSourceType;
+			youtubeSourceType?: YouTubeSource['source_type'];
+		}
+	): VideoSource[] {
 		if (!isExternalSourceType(sourceConfig.type) || !sourceConfig.youtubeSourceType) return sources;
 		return sources.filter((source) => source.source_type === sourceConfig.youtubeSourceType);
 	}
+
+	$: sectionSources = Object.fromEntries(
+		platformSourceEntries.map(([sourceKey, sourceConfig]) => [
+			sourceKey,
+			filterSourcesForSection($videoSourceStore?.[sourceConfig.type] ?? [], sourceConfig)
+		])
+	) as Record<string, VideoSource[]>;
 
 	onMount(() => {
 		const requestedPlatform = $page.url.searchParams.get('platform');
@@ -1860,7 +1873,7 @@
 				{/if}
 				<div class="grid gap-6">
 					{#each platformSourceEntries as [sourceKey, sourceConfig] (sourceKey)}
-						{@const sources = getSourcesForSection(sourceConfig)}
+						{@const sources = sectionSources[sourceKey] ?? []}
 						<Card>
 							<CardHeader class="cursor-pointer" onclick={() => toggleCollapse(sourceKey)}>
 								<CardTitle
