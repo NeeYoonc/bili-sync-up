@@ -86,11 +86,11 @@
 				whitelistKeywords = response.data.whitelist_keywords || [];
 				caseSensitive = response.data.case_sensitive ?? true;
 				minDurationSeconds =
-					response.data.min_duration_seconds !== undefined
+					response.data.min_duration_seconds != null
 						? String(response.data.min_duration_seconds)
 						: '';
 				maxDurationSeconds =
-					response.data.max_duration_seconds !== undefined
+					response.data.max_duration_seconds != null
 						? String(response.data.max_duration_seconds)
 						: '';
 				publishedAfter = response.data.published_after || '';
