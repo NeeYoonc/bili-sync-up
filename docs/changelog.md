@@ -4,7 +4,7 @@
 
 **新增**
 
-- **全站换新图标（粉发少女）**：此前浏览器标签页图标、侧边栏 logo、PWA 应用图标、文档站首页配图与群晖套件图标都是粉色电视小人。现在统一换成新的粉发少女头像：Web 端 favicon / icon-192 / icon-512、群晖套件 PACKAGE_ICON 72/256/64、文档站首页的 logo.webp 与 icon.png 同步更新，保留圆角透明背景。
+- **全站换新图标（粉发少女）**：此前浏览器标签页图标、侧边栏 logo、PWA 应用图标、文档站顶栏 logo 与首页配图、README 顶部配图、群晖套件图标都是旧的粉色电视小人。现在统一换成新的粉发少女头像：Web 端 favicon / icon-192 / icon-512、群晖套件 PACKAGE_ICON 72/256/64、文档站 icon.svg / logo.webp / icon.png 与 README 顶部 socialify logo 同步更新，保留圆角透明背景。
 
 **修复**
 
